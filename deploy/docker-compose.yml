@@ -965,10 +965,17 @@ services:
   #   docker compose --env-file ../.env up -d news-recorder
   #   docker compose --env-file ../.env logs --tail 50 news-recorder
   #
-  # The keys are the ones it reads: SEC_EMAIL and NAME for EDGAR,
-  # FINNHUB_API_KEY for Finnhub, GROQ_API_KEY for the impact labels, and the
-  # ops webhook for the cards. It refuses to start if any of the four is empty. `news.db` sits on research-data
-  # beside `pit.db`, and research-backup copies both.
+  # The keys are the ones it reads: SEC_EMAIL and NAME for EDGAR (no other
+  # source sends them), FINNHUB_API_KEY for Finnhub, GROQ_API_KEY for the
+  # impact labels, and the ops webhook for the cards. It refuses to start if
+  # SEC_EMAIL, FINNHUB_API_KEY, GROQ_API_KEY or the webhook is empty.
+  #
+  # The classifier posts to #ops when Groq refuses it (a bad key, a spent
+  # quota, an outage) and again when it works. During the refusal it writes no
+  # label and the items stay queued.
+  #
+  # `news.db` sits on research-data beside `pit.db`, and research-backup
+  # copies both.
   news-recorder:
     image: ${NEMO_IMAGE:-nemo-data:local}
     container_name: nemo-news-recorder
@@ -1028,7 +1035,8 @@ services:
   # `service_healthy`: a recorder with one dead feed would keep the API down.
   #
   #   docker compose --env-file ../.env up -d news-api
-  #   curl -s -H "Authorization: Bearer $NEMO_NEWS_TOKEN" http://127.0.0.1:8817/news/coverage?from=...&to=...
+  #   curl -s -H "Authorization: Bearer $NEMO_NEWS_TOKEN" \
+  #     "http://127.0.0.1:8817/news/coverage?from=...&to=..."
   news-api:
     image: ${NEMO_IMAGE:-nemo-data:local}
     container_name: nemo-news-api

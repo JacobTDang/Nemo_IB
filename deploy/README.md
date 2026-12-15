@@ -1112,21 +1112,34 @@ every minute, and `gdelt` every fifteen minutes. Each poll writes one row to
 `run_log`, whether it worked or not. A failed poll prints its error to the log.
 
 **Labels.** One more thread in the same process labels every item that has no
-label, from its headline alone, through Groq (`llama-3.3-70b-versatile`, at most
+label, from its headline alone, through Groq (`llama-3.1-8b-instant`, at most
 25 requests a minute). A label holds an impact (`high`, `medium` or `low`), the
 markets it can move (`MNQ`, `MGC` and the tickers the headline names), the model,
 and a `classifier_version`: a hash of the prompt and the model. A new prompt is a
-new version and the old labels stay. A reply that does not match the schema, or a
-request that fails, is tried once more. After the second failure the item gets
-the impact `unlabelled` and the error text. It is never `low`, so a reader that
-filters on impact cannot mistake a Groq outage for quiet news.
+new version and the old labels stay.
 
-The thread takes the newest unlabelled item first. A GDELT poll can bring
-hundreds of items, and at 25 requests a minute the oldest-first order would
-label a Fed headline behind them. A label made more than ten minutes after its
-item was recorded has `live` set to 0, and readers skip it unless they ask. The
-thread is the only writer of labels and commits one label per transaction, so
-label ids grow in commit order.
+Two kinds of failure, and they are not the same:
+
+- **A reply that does not match the schema** is about one item. It is tried once
+  more. After the second failure the item gets the impact `unlabelled` and the
+  error text. It is never `low`, so a reader that filters on impact cannot
+  mistake a bad reply for quiet news.
+- **A refusal from Groq** is about the service: a bad key (401, 403), a spent
+  quota (429), an outage (5xx), a timeout. No label is written, and the item
+  stays queued. The thread waits 5 seconds, then 10, 20 and so on up to 5
+  minutes, and tries the same item again. The first refusal posts one card to
+  #ops. The first label written after it posts one more. If this wrote
+  `unlabelled` for each item, one wrong key would fill the table with rows that
+  nothing labels again.
+
+The thread takes the oldest unlabelled item first, so no item waits behind a
+burst of newer ones. A GDELT poll can bring hundreds of items. At 25 requests a
+minute the later ones wait, and a label made more than ten minutes after its
+item was recorded has `live` set to 0. Readers skip it unless they ask. It also
+means the first start on a database that was recorded without the classifier
+labels the whole backlog, oldest first, before it reaches fresh items. The thread
+is the only writer of labels and commits one label per transaction, so label ids
+grow in commit order.
 
 **Feeds that do not answer are not polled.** The Treasury press feed in
 `daemons/rss_feeds.yaml` (`home.treasury.gov/rss/press`) answered 404 on
@@ -1189,9 +1202,9 @@ timezone is refused too. The API never guesses a zone.
 | Endpoint | Takes | Returns |
 |---|---|---|
 | `GET /news` | `from`, `to`, `known_at`, `require`; optional `min_impact`, `markets`, `classifier_version`, `live_only` | Items recorded in the span and by `known_at`, oldest first, each with its newest visible label, and the coverage of every source |
-| `GET /news/labels` | `after`, `since`, `require`; optional `min_impact`, `markets`, `classifier_version`, `live_only`, `limit` | Labels with an id above `after`, in id order, each with its item. `more`, the coverage of every source from `since` to now, and `last_item_recorded_at` and `last_labelled_at` |
+| `GET /news/labels` | `after`, `since`, `require`; optional `min_impact`, `markets`, `classifier_version`, `live_only`, `limit` | Labels with an id above `after`, in id order, each with its item. `more`, `next_after`, the coverage of every source from `since` to now, and `last_item_recorded_at` and `last_labelled_at` |
 | `GET /news/coverage` | `from`, `to` | Per source: interval, polls, gaps |
-| `GET /health` | nothing, and no token | 200 when every source has a successful poll in its last three intervals, else 503 naming the stale sources |
+| `GET /health` | nothing, and no token | 200 when every source has a successful poll in its last three intervals, else 503 naming the stale sources. When the database cannot be read, 503 with the fixed body `{"status": "unreadable"}` and `known_at`; the cause goes to the log only |
 
 `require` is a comma-separated list of sources the caller cannot do without, for
 example `finnhub_general,edgar_8k,rss:fed-press`. It is required, and an unknown
@@ -1206,7 +1219,14 @@ coverage check runs over the time since then. `last_item_recorded_at` and
 `last_labelled_at` come from all items and all labels, not only the ones that
 passed the filters. When the first keeps moving and the second does not, the
 classifier is stuck. `limit` is 500 unless set, and at most 1000; `more` is true
-when there is another page.
+when another matching label waits past this page.
+
+`next_after` is the highest label id the read went through, whether the label
+matched the filters or not. Send it as `after` on the next call, and not the id
+of the last label returned. A poller with `min_impact=high` that gets no labels
+back still gets a `next_after` past the low ones it was shown, so it does not
+read them again. It equals `after` when nothing new was scanned. The read stops
+before a label that is not yet knowable, so the cursor never jumps one.
 
 An option that the endpoint does not take is a 400, and so is one given twice.
 `min_impct=high` would otherwise run unfiltered and look like a quiet answer.
