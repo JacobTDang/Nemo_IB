@@ -37,7 +37,7 @@ Choices where the review text leaves room (reported in the PR):
 ## Dependency findings
 
 - The image ships neither `daemons/` nor `agent/`. Its `server` group has no `feedparser`, `pyyaml`, `openai` or `ollama`. So the adapters live in `news/`, take the daemons' endpoints and parameters as a model, fetch with `httpx` and parse feeds with `lxml`. The feed list is a Python module. Where `gdelt_poller.py` returns `[]` on failure, the adapter raises.
-- The classifier is a thin `httpx` client for Groq's chat endpoint with its own 25 requests per minute limiter and a prompt modelled on `Materiality_Classifier`'s. It does not import `agent/`. A test pins its rate to `daemons.news_watcher.MATERIALITY_RPM`.
+- The classifier is a thin `httpx` client for Groq's chat endpoint with its own 25 requests per minute limiter and a prompt modelled on `Materiality_Classifier`'s. It does not import `agent/`. A test pins its rate at 25.
 - Adapters reuse `tools.web_search_server.sec_series._require_identity`, `tools.news_agregator.finnhub_utils.get_api_key`, `common.secret.Secret` and `research.discord_post`, all of which the image ships.
 
 ## Feeds checked on 2026-12-15 (one GET each)
@@ -153,7 +153,7 @@ Branch `news-api` from `news-recorder` in `.claude/worktrees/news-api`.
 
 ## Task 2.2: Classifier
 
-- [ ] Write failing tests with a stub transport (no network): valid JSON gives a label with `impact`, `markets` (`MNQ`, `MGC`, tickers) and the `classifier` and `classifier_version` (prompt hash); output that does not match the schema is retried once, then written as `unlabelled` with the error; an HTTP error is retried once, then `unlabelled`; a prompt change writes a new version and keeps the old label; the limiter paces at 25 requests a minute and its constant equals `daemons.news_watcher.MATERIALITY_RPM`; the key goes in an `Authorization` header and never in an error or log; a missing `GROQ_API_KEY` raises naming it and is not swallowed; the module imports nothing from `agent/`.
+- [ ] Write failing tests with a stub transport (no network): valid JSON gives a label with `impact`, `markets` (`MNQ`, `MGC`, tickers) and the `classifier` and `classifier_version` (prompt hash); output that does not match the schema is retried once, then written as `unlabelled` with the error; an HTTP error is retried once, then `unlabelled`; a prompt change writes a new version and keeps the old label; the limiter paces at 25 requests a minute; the key goes in an `Authorization` header and never in an error or log; a missing `GROQ_API_KEY` raises naming it and is not swallowed; the module imports nothing from `agent/`.
 - [ ] Implement `news/classifier.py`: a thin `httpx` call to Groq's chat endpoint in JSON mode, a sliding-window limiter, and a prompt modelled on `Materiality_Classifier`'s that also returns `markets`. Commit `Add the Groq impact classifier for news items`.
 
 ## Task 2.3: Classifier loop in the recorder
@@ -174,7 +174,7 @@ The classifier needs no new package, so the Dockerfile and the `server` group st
 
 ## Task 2.6: Compose and docs
 
-- [ ] Write failing tests: compose has `news-api` on `${NEMO_BIND_ADDR}:8817`, read-only volume, `NEMO_NEWS_TOKEN`, healthcheck on `/health`; `NEMO_NEWS_TOKEN` is in `.env.example` and named in `deploy/README.md`.
+- [ ] Write failing tests: compose has `news-api` on `${NEMO_BIND_ADDR}:8817`, the `research-data` volume mounted writable (a WAL database needs its `-shm` file; the connection is what is read-only), `NEMO_NEWS_TOKEN`, healthcheck on `/health`; `NEMO_NEWS_TOKEN` is in `.env.example` and named in `deploy/README.md`.
 - [ ] Implement. Update `README.md` and `deploy/README.md`. Run the offline suite and `ruff check .`. Commit.
 - [ ] Mutation check: drop the `require` filter on 409, the `live_only` default, the token check, the `known_at <= now` check; each must fail a named test.
 - [ ] Push, open the PR with base `news-recorder`.
