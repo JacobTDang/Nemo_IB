@@ -182,6 +182,106 @@ def test_a_headline_groq_rejects_twice_is_written_unlabelled_with_the_status(sto
     assert store.unlabelled(5) == [], "it is done, and the queue moves on"
 
 
+GONE = {"error": {"message": "The model `llama-3.1-8b-instant` has been decommissioned"}}
+
+
+def test_five_rejections_in_a_row_are_five_to_start_with():
+    assert clf.REJECTIONS_BEFORE_OUTAGE == 5
+
+
+def test_the_fifth_rejection_in_a_row_is_a_provider_error_with_the_reason():
+    """A model Groq has removed answers 404 to every headline. One of those is
+    about the item. Five in a row are about the request the service no longer
+    accepts, and each would turn the next item into a permanent `unlabelled`."""
+    c = make(Wire(reply(GONE, 404)))
+    for _ in range(clf.REJECTIONS_BEFORE_OUTAGE - 1):
+        with pytest.raises(clf.ClassifierError) as raised:
+            c.classify("x")
+        assert not isinstance(raised.value, clf.ProviderError)
+    with pytest.raises(clf.ProviderError) as raised:
+        c.classify("x")
+    assert "HTTP 404" in str(raised.value) and "decommissioned" in str(raised.value)
+    assert "(5 rejected requests in a row)" in str(raised.value)
+
+
+def test_it_stays_an_outage_until_groq_answers_a_request_and_then_starts_over():
+    wire = Wire(*([reply(GONE, 404)] * 6), reply(GOOD), reply(GONE, 404))
+    c = make(wire)
+    for _ in range(4):
+        with pytest.raises(clf.ClassifierError):
+            c.classify("x")
+    for count in (5, 6):
+        with pytest.raises(clf.ProviderError, match=rf"\({count} rejected"):
+            c.classify("x")
+    assert c.classify("x").impact == "high"
+    with pytest.raises(clf.ClassifierError) as raised:
+        c.classify("x")
+    assert not isinstance(raised.value, clf.ProviderError), "the count starts over"
+
+
+def test_a_reply_that_does_not_parse_still_shows_the_request_was_accepted():
+    wire = Wire(*([reply(GONE, 404)] * 4), reply(completion("not json")), reply(GONE, 404))
+    c = make(wire)
+    for _ in range(4):
+        with pytest.raises(clf.ClassifierError):
+            c.classify("x")
+    with pytest.raises(clf.ClassifierError, match="JSON|schema|impact") as raised:
+        c.classify("x")
+    assert not isinstance(raised.value, clf.ProviderError)
+    for _ in range(4):
+        with pytest.raises(clf.ClassifierError) as raised:
+            c.classify("x")
+        assert not isinstance(raised.value, clf.ProviderError)
+
+
+def test_a_refusal_or_an_outage_between_rejections_does_not_start_the_count_over():
+    wire = Wire(*([reply(GONE, 404)] * 4), reply({}, 503), reply(GONE, 404))
+    c = make(wire)
+    for _ in range(4):
+        with pytest.raises(clf.ClassifierError):
+            c.classify("x")
+    with pytest.raises(clf.ProviderError, match="503"):
+        c.classify("x")
+    with pytest.raises(clf.ProviderError, match=r"HTTP 404.*\(5 rejected"):
+        c.classify("x")
+
+
+def test_any_mix_of_item_level_4xx_counts_and_the_last_status_is_named():
+    wire = Wire(*(reply(GONE, status) for status in (400, 404, 413, 422, 400)))
+    c = make(wire)
+    for _ in range(4):
+        with pytest.raises(clf.ClassifierError):
+            c.classify("x")
+    with pytest.raises(clf.ProviderError, match="HTTP 400"):
+        c.classify("x")
+
+
+def test_the_outage_message_holds_no_key():
+    echo = {"error": {"message": f"model gone for {KEY}"}}
+    c = make(Wire(reply(echo, 404)))
+    for _ in range(clf.REJECTIONS_BEFORE_OUTAGE - 1):
+        with pytest.raises(clf.ClassifierError):
+            c.classify("x")
+    with pytest.raises(clf.ProviderError) as raised:
+        c.classify("x")
+    assert KEY not in str(raised.value)
+
+
+def test_a_removed_model_writes_two_unlabelled_rows_and_then_no_label_at_all(store):
+    store.record([RawItem(source="finnhub_general", source_id=str(n),
+                          headline=f"Headline {n}", url="u") for n in (2, 3)],
+                 recorded_at=T0)
+    wire = Wire(reply(GONE, 404))
+    c = make(wire)
+    items = store.unlabelled(5)
+    clf.label_item(store, c, items[0], now=lambda: T0)
+    clf.label_item(store, c, items[1], now=lambda: T0)
+    with pytest.raises(clf.ProviderError):
+        clf.label_item(store, c, items[2], now=lambda: T0)
+    assert len(wire.requests) == 5
+    assert [i["headline"] for i in store.unlabelled(5)] == ["Headline 3"]
+
+
 def test_the_model_is_the_free_tier_eight_billion_instant_model():
     assert clf.MODEL == "llama-3.1-8b-instant"
 

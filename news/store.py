@@ -506,12 +506,17 @@ class NewsStore:
         return count
 
     UNLABELLED_SQL = (
-        "SELECT i.* FROM news_item i WHERE i.id > ? AND NOT EXISTS ("
+        "SELECT i.id, i.headline, i.recorded_at FROM news_item i "
+        "WHERE i.id > ? AND NOT EXISTS ("
         "  SELECT 1 FROM news_label l WHERE l.item_id = i.id) "
         "ORDER BY i.id LIMIT ?")
 
     def unlabelled(self, limit: int = 1, *, after_id: int = 0) -> List[Dict[str, Any]]:
         """Items past `after_id` that have no label of any kind, oldest first.
+
+        Each is `id`, `headline` and `recorded_at`, and nothing else: the
+        classifier labels a headline, and `LabelQueue` holds every item it has
+        not labelled in memory. A body can be long, so it is never read.
 
         Oldest first, by id. `LabelQueue` calls this with the highest id it has
         already loaded as `after_id`, so a call looks only at what is new. The
@@ -523,7 +528,8 @@ class NewsStore:
         """
         with self._read() as conn:
             rows = conn.execute(self.UNLABELLED_SQL, (after_id, limit)).fetchall()
-        return [_item_dict(row) for row in rows]
+        return [{"id": row["id"], "headline": row["headline"],
+                 "recorded_at": row["recorded_at"]} for row in rows]
 
     def labels_after(self, label_id: int, require: Mapping[str, float], *,
                      since: Moment, now: Optional[Moment] = None,

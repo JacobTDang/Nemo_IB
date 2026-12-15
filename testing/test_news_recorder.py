@@ -481,6 +481,37 @@ def test_unlabelled_walks_the_primary_key_and_probes_the_label_index(store):
     assert "idx_news_label_item" in plan, plan
 
 
+def test_unlabelled_carries_only_the_id_the_headline_and_the_recorded_at(store):
+    store.record([RawItem(source="finnhub_general", source_id="1", headline="Fed holds",
+                          url="https://e.com/1", body="x" * 5000, tickers=["SPY"])],
+                 recorded_at=T0)
+    [row] = store.unlabelled(5)
+    assert set(row) == {"id", "headline", "recorded_at"}, row
+    assert row["headline"] == "Fed holds"
+
+
+def test_the_unlabelled_query_never_reads_the_body_or_the_other_columns(store):
+    """A GDELT burst is thousands of items with bodies. The queue holds them in
+    memory, so a column the classifier does not use must not be read at all."""
+    import sqlite3
+
+    store.record([item(1)], recorded_at=T0)
+    read = set()
+
+    def authorizer(action, table, column, *_):
+        if action == sqlite3.SQLITE_READ and table == "news_item":
+            read.add(column)
+        return sqlite3.SQLITE_OK
+
+    conn = sqlite3.connect(store.path)
+    try:
+        conn.set_authorizer(authorizer)
+        conn.execute(NewsStore.UNLABELLED_SQL, (0, 5)).fetchall()
+    finally:
+        conn.close()
+    assert read == {"id", "headline", "recorded_at"}, read
+
+
 def test_an_item_labelled_unlabelled_is_not_picked_again(store):
     store.record([item(1)], recorded_at=T0)
     only = store.unlabelled(1)[0]
@@ -614,6 +645,52 @@ def test_the_loop_reads_only_what_it_has_not_loaded_yet(store):
     assert len(starts) == 4, "one cheap query per iteration"
 
 
+class Mono:
+    """A monotonic clock the test moves by hand."""
+
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, seconds):
+        self.t += seconds
+
+
+def depths(capsys):
+    import re
+
+    return [int(n) for n in re.findall(r"queue depth (\d+)", capsys.readouterr().err)]
+
+
+def test_the_queue_depth_is_logged_once_a_minute(store, capsys):
+    store.record([item(n) for n in range(1, 11)], recorded_at=T0)
+    mono = Mono()
+    stub = StubClassifier(on_call=lambda call: mono.advance(20.0))
+    classify_loop(store, stub, FakeStop(loops=1), Poster(), monotonic=mono)
+    assert depths(capsys) == [10, 7, 4, 1], "at the start, then every 60 s"
+
+
+def test_an_empty_queue_is_logged_too_so_a_quiet_minute_shows_the_thread_is_alive(
+        store, capsys):
+    mono = Mono()
+
+    class Ticking(FakeStop):
+        def wait(self, timeout=None):
+            mono.advance(timeout)
+            return super().wait(timeout)
+
+    classify_loop(store, StubClassifier(), Ticking(loops=25), Poster(), monotonic=mono)
+    assert depths(capsys) == [0, 0, 0]
+
+
+def test_the_queue_depth_line_names_the_classifier(store, capsys):
+    store.record([item(1)], recorded_at=T0)
+    classify_loop(store, StubClassifier(), FakeStop(loops=1), Poster(), monotonic=Mono())
+    assert "news-recorder: classifier: queue depth 1" in capsys.readouterr().err
+
+
 def queue_of(store, **kw):
     q = recorder.LabelQueue(store, **kw)
     q.refill()
@@ -622,6 +699,12 @@ def queue_of(store, **kw):
 
 def test_the_queue_is_empty_before_anything_is_recorded(store):
     assert queue_of(store).pick(LATE) is None
+
+
+def test_the_queue_holds_only_the_id_the_headline_and_the_recorded_at(store):
+    store.record([RawItem(source="gdelt", headline="Burst", url="https://g.example/1",
+                          body="x" * 5000)], recorded_at=T0)
+    assert set(queue_of(store).pick(LATE)) == {"id", "headline", "recorded_at"}
 
 
 def test_done_takes_only_the_item_that_pick_returned(store):
@@ -783,6 +866,59 @@ def test_the_outage_is_printed_with_the_wait(store, capsys):
                   FakeStop(loops=1), Poster())
     err = capsys.readouterr().err
     assert "HTTP 401" in err and "5" in err
+
+
+class OpenLimiter:
+    def acquire(self):
+        pass
+
+
+def groq_answering(*statuses, message="The model `llama-3.1-8b-instant` has been decommissioned"):
+    """A real GroqClassifier over a stub transport. Each request takes the next
+    status from `statuses`; the last one repeats. A 200 is a good label."""
+    import httpx
+
+    hits, answers = [], list(statuses)
+
+    def handler(request):
+        hits.append(request)
+        status = answers.pop(0) if len(answers) > 1 else answers[0]
+        if status == 200:
+            content = json.dumps({"impact": "medium", "markets": ["MNQ"]})
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+        return httpx.Response(status, json={"error": {"message": message}})
+
+    groq = clf.GroqClassifier(clf.Secret("gsk_test_key_0123456789"), limiter=OpenLimiter(),
+                              transport=httpx.MockTransport(handler))
+    return groq, hits
+
+
+def test_a_model_groq_no_longer_serves_stops_the_queue_after_two_unlabelled_rows(store):
+    """A removed model answers 404 to every item. Read as a fault of each item,
+    that turns the whole queue into permanent `unlabelled` rows. After five
+    rejections in a row it is an outage: backoff, and a card."""
+    store.record([item(n) for n in range(1, 7)], recorded_at=T0)
+    groq, hits = groq_answering(404)
+    post, stop = Poster(), FakeStop(loops=3)
+    classify_loop(store, groq, stop, post)
+    assert [impact for _, impact in label_rows(store)] == ["unlabelled", "unlabelled"]
+    assert len(hits) == 7, "two attempts for each of two items, then one a wait"
+    assert len(store.unlabelled(10)) == 4, "the rest stay queued for when it works again"
+    assert stop.delays == [5.0, 10.0, 20.0]
+    assert len(post.cards) == 1
+    assert "404" in post.cards[0] and "decommissioned" in post.cards[0]
+
+
+def test_the_queue_is_labelled_again_when_groq_accepts_requests_again(store):
+    store.record([item(n) for n in range(1, 7)], recorded_at=T0)
+    groq, hits = groq_answering(*([404] * 7), 200)
+    post, stop = Poster(), FakeStop(loops=4)
+    classify_loop(store, groq, stop, post)
+    assert [impact for _, impact in label_rows(store)] == \
+        ["unlabelled", "unlabelled", "medium", "medium", "medium", "medium"]
+    assert store.unlabelled(10) == []
+    assert stop.delays == [5.0, 10.0, 20.0, 5.0]
+    assert len(post.cards) == 2 and "labelling again" in post.cards[1]
 
 
 def test_run_starts_the_classifier_beside_the_sources(store):
