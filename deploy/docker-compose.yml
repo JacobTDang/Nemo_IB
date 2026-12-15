@@ -970,6 +970,12 @@ services:
   # impact labels, and the ops webhook for the cards. It refuses to start if
   # SEC_EMAIL, FINNHUB_API_KEY, GROQ_API_KEY or the webhook is empty.
   #
+  # NEWS_CLASSIFIER=off records headlines and writes no label, and then
+  # GROQ_API_KEY is not needed. It is the only way to run without the key: a
+  # missing key never switches the classifier off, and any value other than
+  # `groq` (the default) or `off` refuses to start. news-api reads the same
+  # setting and reports it, so recreate both after a change.
+  #
   # The classifier posts to #ops on the third refusal in a row from Groq (a
   # bad key, a spent quota, an outage) and again when it works. During a
   # refusal it writes no label and the items stay queued.
@@ -1003,6 +1009,7 @@ services:
       NAME: ${NAME:-}
       FINNHUB_API_KEY: ${FINNHUB_API_KEY:-}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
+      NEWS_CLASSIFIER: ${NEWS_CLASSIFIER:-groq}
       NEMO_DISCORD_OPS_WEBHOOK_URL: ${NEMO_DISCORD_OPS_WEBHOOK_URL:-}
     volumes:
       - research-data:/app/data
@@ -1029,6 +1036,10 @@ services:
   # three intervals, so an unhealthy container here means the record has a hole
   # right now. It does not restart on its own; the recorder does the recording.
   #
+  # Every answer carries `classifier`, `groq` or `off`, from NEWS_CLASSIFIER, the
+  # same setting the recorder reads. `off` means no label is written, so an
+  # empty /news/labels is not quiet news. It refuses to start on any other value.
+  #
   # news-recorder starts first so the file exists. The API refuses to start
   # without it and `restart: unless-stopped` retries, so the order is a
   # convenience and not a guarantee, and it is deliberately not
@@ -1049,6 +1060,7 @@ services:
       <<: *clock-env
       NEMO_NEWS_DB: /app/data/news.db
       NEMO_NEWS_TOKEN: ${NEMO_NEWS_TOKEN:-}
+      NEWS_CLASSIFIER: ${NEWS_CLASSIFIER:-groq}
     volumes:
       - research-data:/app/data
     tmpfs:

@@ -31,6 +31,11 @@ def z(moment: datetime) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+@pytest.fixture(autouse=True)
+def no_ambient_classifier_setting(monkeypatch):
+    monkeypatch.delenv("NEWS_CLASSIFIER", raising=False)
+
+
 @pytest.fixture
 def writer(tmp_path):
     store = NewsStore(tmp_path / "news.db")
@@ -519,11 +524,67 @@ def test_an_unreadable_store_answers_a_fixed_string_and_prints_the_cause(
                          clock=lambda: NOW)
     got = TestClient(app).get("/health")
     assert got.status_code == 503
-    assert got.json() == {"status": "unreadable",
+    assert got.json() == {"status": "unreadable", "classifier": "groq",
                           "known_at": "2026-12-15T14:30:00.000000Z"}
     assert "secret-path" not in got.text and "OperationalError" not in got.text
     err = capsys.readouterr().err
     assert "secret-path" in err and "OperationalError" in err
+
+
+# ------------------------------------------------------------ the classifier is on or off
+
+def serve(writer, **kwargs):
+    poll_all(writer)
+    app = api.create_app(NewsStore(writer.path, readonly=True), token=TOKEN,
+                         clock=lambda: NOW, **kwargs)
+    return TestClient(app)
+
+
+def test_every_endpoint_says_the_classifier_is_on_by_default(writer):
+    http = serve(writer)
+    assert http.get("/health").json()["classifier"] == "groq"
+    assert feed(http).json()["classifier"] == "groq"
+    assert news(http).json()["classifier"] == "groq"
+
+
+def test_health_and_the_label_feed_say_when_the_classifier_is_off(writer):
+    """Without it an empty feed reads as quiet news, and it is no label at all."""
+    http = serve(writer, classifier="off")
+    health = http.get("/health")
+    assert health.status_code == 200, "off is a choice, not a fault"
+    assert health.json()["status"] == "ok" and health.json()["classifier"] == "off"
+    body = feed(http).json()
+    assert body["classifier"] == "off" and body["labels"] == []
+    assert news(http).json()["classifier"] == "off"
+
+
+def test_a_stale_health_and_a_gap_answer_say_it_too(writer):
+    poll_all(writer, skip=("gdelt",))
+    app = api.create_app(NewsStore(writer.path, readonly=True), token=TOKEN,
+                         clock=lambda: NOW, classifier="off")
+    http = TestClient(app)
+    stale = http.get("/health")
+    assert stale.status_code == 503 and stale.json()["classifier"] == "off"
+    gap = feed(http, require="gdelt")
+    assert gap.status_code == 409 and gap.json()["classifier"] == "off"
+
+
+def test_the_app_reads_the_setting_the_recorder_reads(writer, monkeypatch):
+    monkeypatch.setenv("NEWS_CLASSIFIER", "off")
+    assert feed(serve(writer)).json()["classifier"] == "off"
+    monkeypatch.setenv("NEWS_CLASSIFIER", "groq")
+    assert feed(serve(writer)).json()["classifier"] == "groq"
+
+
+@pytest.mark.parametrize("value", ["none", "false", "gorq"])
+def test_the_app_refuses_a_classifier_setting_that_is_neither_groq_nor_off(
+        writer, monkeypatch, value):
+    monkeypatch.setenv("NEWS_CLASSIFIER", value)
+    with pytest.raises(RuntimeError, match="NEWS_CLASSIFIER"):
+        serve(writer)
+    monkeypatch.delenv("NEWS_CLASSIFIER")
+    with pytest.raises(RuntimeError, match="NEWS_CLASSIFIER"):
+        serve(writer, classifier=value)
 
 
 # ------------------------------------------------------------------------- main
@@ -544,3 +605,12 @@ def test_main_serves_on_port_8080_inside_the_container(monkeypatch, writer):
     assert api.main() == 0
     assert seen["port"] == 8080 and seen["host"] == "0.0.0.0"
     assert seen["app"].state.store.readonly, "the served store is opened read-only"
+
+
+def test_main_refuses_to_start_on_a_bad_classifier_setting(monkeypatch, capsys, writer):
+    monkeypatch.setenv("NEMO_NEWS_TOKEN", TOKEN)
+    monkeypatch.setenv("NEMO_NEWS_DB", writer.path)
+    monkeypatch.setenv("NEWS_CLASSIFIER", "none")
+    monkeypatch.setattr(api.uvicorn, "run", lambda *a, **k: pytest.fail("it started"))
+    assert api.main() == 2
+    assert "NEWS_CLASSIFIER" in capsys.readouterr().err

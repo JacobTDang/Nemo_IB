@@ -610,6 +610,14 @@ The recorder refuses to start when `SEC_EMAIL`, `FINNHUB_API_KEY`,
 any other error stops the container, and `restart: unless-stopped` starts it
 again.
 
+To run without a Groq key, set `NEWS_CLASSIFIER` to `off` in `.env`. The
+recorder then records headlines and writes no label, and `GROQ_API_KEY` is not
+needed. This is the only way to run without the key: a key that is missing never
+switches the classifier off. The default is `groq`, and any other value refuses
+to start. `news-api` reads the same setting and puts `"classifier": "off"` in its
+answers, so an empty label feed is not read as quiet news. Recreate
+`news-recorder` and `news-api` after a change.
+
 ```bash
 cd deploy
 docker compose --env-file ../.env up -d news-recorder

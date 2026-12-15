@@ -67,7 +67,7 @@ def test_the_recorder_runs_the_module_from_the_shared_image(recorder):
 def test_the_recorder_holds_only_the_keys_it_reads(recorder):
     assert set(recorder["environment"]) == {
         "TZ", "NEMO_NEWS_DB", "SEC_EMAIL", "NAME", "FINNHUB_API_KEY",
-        "GROQ_API_KEY", "NEMO_DISCORD_OPS_WEBHOOK_URL"}
+        "GROQ_API_KEY", "NEWS_CLASSIFIER", "NEMO_DISCORD_OPS_WEBHOOK_URL"}
 
 
 def test_the_recorder_writes_news_db_to_the_volume_the_backup_reads(recorder):
@@ -112,7 +112,8 @@ def test_news_api_is_always_on_and_bound_like_the_other_servers(api_service):
 
 
 def test_news_api_holds_its_token_and_the_database_path_and_nothing_else(api_service):
-    assert set(api_service["environment"]) == {"TZ", "NEMO_NEWS_DB", "NEMO_NEWS_TOKEN"}
+    assert set(api_service["environment"]) == {
+        "TZ", "NEMO_NEWS_DB", "NEMO_NEWS_TOKEN", "NEWS_CLASSIFIER"}
     assert api_service["environment"]["NEMO_NEWS_TOKEN"] == "${NEMO_NEWS_TOKEN:-}"
 
 
@@ -127,6 +128,22 @@ def test_news_api_is_healthy_only_when_health_answers_200(api_service):
     probe = " ".join(api_service["healthcheck"]["test"])
     assert "localhost:8080/health" in probe and "/ready" not in probe
     assert int(api_service["healthcheck"]["start_period"].rstrip("s")) >= 120
+
+
+def test_the_recorder_and_the_api_read_the_classifier_switch_from_the_same_setting(
+        recorder, api_service):
+    """Both default to groq. They are separate containers that share only the
+    volume, so the same compose line is what keeps them saying the same thing."""
+    for service in (recorder, api_service):
+        assert service["environment"]["NEWS_CLASSIFIER"] == "${NEWS_CLASSIFIER:-groq}"
+
+
+def test_the_classifier_switch_is_documented_for_the_operator():
+    env_example = (REPO / ".env.example").read_text()
+    assert re.search(r"^NEWS_CLASSIFIER=groq$", env_example, re.M)
+    page = (REPO / "deploy" / "README.md").read_text()
+    assert "`NEWS_CLASSIFIER`" in page
+    assert "`NEWS_CLASSIFIER`" in (REPO / "README.md").read_text()
 
 
 def test_the_token_is_documented_for_the_operator():

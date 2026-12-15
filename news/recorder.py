@@ -21,7 +21,7 @@ from collections import deque
 from datetime import datetime, timedelta
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
-from news.classifier import GroqClassifier, ProviderError, label_item
+from news.classifier import GroqClassifier, ProviderError, classifier_mode, label_item
 from news.sources import PartialFetch, Source, SourceError, all_sources
 from news.store import LIVE_WINDOW, NewsStore, _as_datetime, iso_utc, utc_now
 from research import discord_post
@@ -370,7 +370,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         discord_post.webhook_url("ops")
         for source in sources:
             source.check()
-        classifier = GroqClassifier.from_env()
+        mode = classifier_mode()
+        classifier = GroqClassifier.from_env() if mode == "groq" else None
     except (discord_post.DiscordError, RuntimeError, ValueError) as exc:
         _warn(f"cannot start: {exc}")
         return 2
@@ -380,8 +381,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for number in (signal.SIGTERM, signal.SIGINT):
         signal.signal(number, lambda *_: stop.set())
     names = ", ".join(s.name for s in sources)
-    print(f"{JOB}: recording {names} into {store.path}, labelling with "
-          f"{classifier.name} ({classifier.version})", flush=True)
+    labelling = (f", labelling with {classifier.name} ({classifier.version})"
+                 if classifier is not None else "")
+    print(f"{JOB}: recording {names} into {store.path}{labelling}", flush=True)
+    if classifier is None:
+        _warn("classifier: off (NEWS_CLASSIFIER=off): headlines are recorded "
+              "and no label is written")
     return run(store, sources, _post_to_ops, stop=stop, classifier=classifier)
 
 

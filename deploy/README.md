@@ -1098,13 +1098,27 @@ docker compose --env-file ../.env up -d news-recorder
 docker compose --env-file ../.env logs --tail 50 news-recorder
 ```
 
-It holds five settings and no more: `SEC_EMAIL` and `NAME` (the EDGAR
+It holds six settings and no more: `SEC_EMAIL` and `NAME` (the EDGAR
 User-Agent; no other source sends them, and every other host gets only the
 User-Agent `Nemo news-recorder`), `FINNHUB_API_KEY`, `GROQ_API_KEY` for the
-impact labels, and `NEMO_DISCORD_OPS_WEBHOOK_URL` for its cards. It refuses to
-start when `SEC_EMAIL`, `FINNHUB_API_KEY`, `GROQ_API_KEY` or the webhook is
-empty, and the log names the setting. `NEMO_NEWS_DB` is fixed in the compose
-file at `/app/data/news.db`, on the `research-data` volume.
+impact labels, `NEWS_CLASSIFIER` (below), and `NEMO_DISCORD_OPS_WEBHOOK_URL` for
+its cards. It refuses to start when `SEC_EMAIL`, `FINNHUB_API_KEY`,
+`GROQ_API_KEY` or the webhook is empty, and the log names the setting.
+`NEMO_NEWS_DB` is fixed in the compose file at `/app/data/news.db`, on the
+`research-data` volume.
+
+**Running without a Groq key.** `NEWS_CLASSIFIER` is `groq` (the default) or
+`off`. With `off` the recorder polls and stores items as usual, starts no
+classifier thread, writes no label, and needs no `GROQ_API_KEY`. It prints one
+line at start to say that the classifier is off. `off` is the only way to run
+without the key: with `groq` a missing key still refuses to start, and any other
+value refuses to start and names the setting. `news-api` reads the same setting.
+Both services get it from the same `.env` line, so recreate both after a change:
+
+```bash
+# in ../.env: NEWS_CLASSIFIER=off
+docker compose --env-file ../.env up -d --force-recreate news-recorder news-api
+```
 
 **What it records.** Five sources, each polled on its own thread:
 `finnhub_general`, `rss:fed-press`, `rss:whitehouse-briefing` and `edgar_8k`
@@ -1217,6 +1231,13 @@ request can write a headline or a label. The volume is still mounted writable.
 SQLite in WAL mode needs to write the `-shm` file to read at all, and a
 read-only mount would fail every read.
 
+**Every response has `classifier`**: `groq` or `off`, from `NEWS_CLASSIFIER`, the
+setting the recorder reads. `off` means the recorder writes no label. Read an
+empty `/news/labels`, or a `/news` with no label on its items, as "nothing was
+labelled", never as quiet news. `/health` stays 200 with the classifier off: it
+reports the sources, and the classifier is a choice and not a fault. The API
+refuses to start when the setting is neither `groq` nor `off`.
+
 **Every response has `known_at`**: Nemo's UTC clock when the query ran. A caller
 that reads as of a time gives its own `known_at`. The API echoes it as `as_of`
 and refuses it (400) when it is later than Nemo's clock. A time with no
@@ -1227,7 +1248,7 @@ timezone is refused too. The API never guesses a zone.
 | `GET /news` | `from`, `to`, `known_at`, `require`; optional `min_impact`, `markets`, `classifier_version`, `live_only` | Items recorded in the span and by `known_at`, oldest first, each with its newest visible label, and the coverage of every source |
 | `GET /news/labels` | `after`, `since`, `require`; optional `min_impact`, `markets`, `classifier_version`, `live_only`, `limit` | Labels with an id above `after`, in id order, each with its item. `more`, `next_after`, the coverage of every source from `since` to now, and `last_item_recorded_at` and `last_labelled_at` |
 | `GET /news/coverage` | `from`, `to` | Per source: interval, polls, gaps |
-| `GET /health` | nothing, and no token | 200 when every source has a successful poll in its last three intervals, else 503 naming the stale sources. When the database cannot be read, 503 with the fixed body `{"status": "unreadable"}` and `known_at`; the cause goes to the log only |
+| `GET /health` | nothing, and no token | 200 when every source has a successful poll in its last three intervals, else 503 naming the stale sources. When the database cannot be read, 503 with the fixed body `{"status": "unreadable"}` with `known_at` and `classifier`; the cause goes to the log only |
 
 `require` is a comma-separated list of sources the caller cannot do without, for
 example `finnhub_general,edgar_8k,rss:fed-press`. It is required, and an unknown
