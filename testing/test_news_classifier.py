@@ -155,6 +155,33 @@ def test_an_envelope_with_no_message_is_a_provider_error(payload):
         make(Wire(reply(payload))).classify("x")
 
 
+@pytest.mark.parametrize("status", [400, 404, 413, 422])
+def test_a_client_error_that_is_not_an_auth_or_quota_refusal_is_about_the_item(status):
+    """Groq can answer 400 (json_validate_failed) for one headline alone. That
+    must not read as an outage, or the item is retried for ever and nothing
+    behind it is labelled."""
+    body = {"error": {"message": "Failed to generate JSON", "type": "invalid_request_error"}}
+    with pytest.raises(clf.ClassifierError, match=str(status)) as raised:
+        make(Wire(reply(body, status))).classify("x")
+    assert not isinstance(raised.value, clf.ProviderError)
+
+
+@pytest.mark.parametrize("status", [301, 302, 500, 502, 503, 504])
+def test_a_status_that_is_not_a_client_error_is_a_provider_error(status):
+    with pytest.raises(clf.ProviderError, match=str(status)):
+        make(Wire(reply(b"", status))).classify("x")
+
+
+@pytest.mark.parametrize("status", [400, 413, 422])
+def test_a_headline_groq_rejects_twice_is_written_unlabelled_with_the_status(store, status):
+    wire = Wire(reply({"error": {"message": "json_validate_failed"}}, status))
+    clf.label_item(store, make(wire), item_of(store), now=lambda: T0)
+    assert len(wire.requests) == 2, "tried once more, as for any reply about the item"
+    label = label_of(store)
+    assert label["impact"] == "unlabelled" and str(status) in label["error"]
+    assert store.unlabelled(5) == [], "it is done, and the queue moves on"
+
+
 def test_the_model_is_the_free_tier_eight_billion_instant_model():
     assert clf.MODEL == "llama-3.1-8b-instant"
 

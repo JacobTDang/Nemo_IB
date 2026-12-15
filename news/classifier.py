@@ -18,6 +18,11 @@ written, and the item stays queued for the recorder to retry after a backoff.
 Otherwise one bad key would fill the table with `unlabelled` rows that nothing
 labels again.
 
+Any other 4xx (400, 413, 422) is about the request, and Groq can answer 400
+(`json_validate_failed`) for one headline alone. That is an item failure like a
+reply that does not parse: tried once more, then `unlabelled`. Treated as an
+outage it would be retried for ever and stop every label behind it.
+
 The version of a label is a hash of the prompt and the model. Change either and
 new labels carry a new version, and old labels stay as they were.
 """
@@ -41,6 +46,9 @@ from common.secret import Secret
 from news.store import NewsStore, utc_now
 
 URL = "https://api.groq.com/openai/v1/chat/completions"
+# A 4xx in this set is about the service: the key, the quota. Any other 4xx is
+# about the request and so about one item. A 3xx or a 5xx is the service.
+SERVICE_REFUSALS = frozenset({401, 403, 429})
 MODEL = "llama-3.1-8b-instant"
 KEY_ENV = "GROQ_API_KEY"
 RPM = 25
@@ -183,9 +191,12 @@ class GroqClassifier:
             raise ProviderError(
                 f"Groq request failed: {type(exc).__name__}") from None
         if response.status_code != 200:
-            raise ProviderError(
-                f"Groq answered HTTP {response.status_code}"
-                + self._detail(response))
+            message = (f"Groq answered HTTP {response.status_code}"
+                       + self._detail(response))
+            status = response.status_code
+            if 400 <= status < 500 and status not in SERVICE_REFUSALS:
+                raise ClassifierError(message)
+            raise ProviderError(message)
         try:
             payload = response.json()
         except ValueError:
