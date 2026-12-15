@@ -491,3 +491,4 @@ def test_main_serves_on_port_8080_inside_the_container(monkeypatch, writer):
                         lambda app, **kw: seen.update(app=app, **kw))
     assert api.main() == 0
     assert seen["port"] == 8080 and seen["host"] == "0.0.0.0"
+    assert seen["app"].state.store.readonly, "the served store is opened read-only"
