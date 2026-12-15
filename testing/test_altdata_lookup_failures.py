@@ -696,8 +696,9 @@ def _usaspending(monkeypatch, *, trailing=0.0, prior=0.0, agencies=None,
 
     def obligations(company_name, start, end, award_types):
         # The two windows run concurrently, so identify by date, not by order:
-        # only the trailing window ends today.
-        window = "trailing" if end == datetime.now().strftime("%Y-%m-%d") else "prior"
+        # only the trailing window ends today, and today is the fetcher's own
+        # UTC day (the local day differs from it every evening).
+        window = "trailing" if end == alt._utc_today().isoformat() else "prior"
         calls.append(("obligations", window))
         if window in fail:
             raise requests.exceptions.HTTPError("500 Server Error")

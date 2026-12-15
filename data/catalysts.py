@@ -4,11 +4,14 @@ Combines per-ticker catalysts (earnings, ex-dividend) with macro catalysts
 (FOMC meetings, CPI/NFP releases) into a single sorted timeline used by the
 analyst to weight near-term price-moving events.
 
-Hard schedules (FOMC, key macro releases) are embedded for 2026 since the FRED
-release calendar API is rate-limited and these dates are publicly fixed. Update
-this table at the start of each year.
+Hard schedules (FOMC, key macro releases) are embedded since the FRED release
+calendar API is rate-limited and these dates are publicly fixed. The FOMC table
+is bounded: a window that reaches past FOMC_CALENDAR_END is refused, because an
+empty FOMC list there would read as "no meeting" when it means "not known".
+Extend the table, and FOMC_CALENDAR_END with it, when the Fed publishes the
+next year.
 """
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional
 import calendar
 import os
@@ -16,13 +19,20 @@ import sys
 from common.secret import Secret
 
 
-# FOMC meeting dates 2026 (final two-day meetings, statement on day 2).
+# FOMC meeting dates 2026-2027 (two-day meetings, statement on day 2).
+# 2027-10-27 is the Fed's "Monetary Policy Strategy Meeting"; 2027 dates stay
+# tentative until the meeting before each confirms them.
 # Source: https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm
-FOMC_DATES_2026 = [
+FOMC_DATES = [
   "2026-01-28", "2026-03-18", "2026-04-29",
   "2026-06-17", "2026-07-29", "2026-09-16",
   "2026-10-28", "2026-12-09",
+  "2027-01-27", "2027-03-17", "2027-04-28",
+  "2027-06-09", "2027-07-28", "2027-09-15",
+  "2027-10-27", "2027-11-17",
 ]
+# The last day the table speaks for. Meetings after it are not yet published.
+FOMC_CALENDAR_END = date(2027, 12, 31)
 
 # Macro release dates (typical day-of-month — exact dates vary).
 # For prod use the FRED /releases/dates API; this is a fallback timeline.
@@ -52,14 +62,25 @@ def _first_friday_of_month(year: int, month: int) -> Optional[datetime]:
   return None
 
 
-def upcoming_catalysts(ticker: str, days_out: int = 60) -> List[Dict[str, Any]]:
+def upcoming_catalysts(ticker: str, days_out: int = 60,
+                       now: Optional[datetime] = None) -> List[Dict[str, Any]]:
   """Aggregate upcoming events that could move the ticker.
 
   Returns sorted list of {type, date, description, impact, ticker?}.
   Sources tried in order; failures are logged and skipped.
+
+  `now` is a naive UTC datetime, the start of the window; it defaults to the
+  current UTC time. Raises RuntimeError when the window runs past the FOMC
+  calendar, since the FOMC events for the rest of it are not known.
   """
-  now = datetime.now()
+  if now is None:
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
   end = now + timedelta(days=days_out)
+  if end.date() > FOMC_CALENDAR_END:
+    raise RuntimeError(
+      f"FOMC calendar ends {FOMC_CALENDAR_END}; the window "
+      f"{now.date()} to {end.date()} runs past it, so the FOMC meetings in it "
+      f"are not known. Add the Fed's next schedule to FOMC_DATES.")
   out: List[Dict[str, Any]] = []
 
   # 1. Earnings date via Finnhub
@@ -75,7 +96,7 @@ def upcoming_catalysts(ticker: str, days_out: int = 60) -> List[Dict[str, Any]]:
     print(f"[catalysts] ex-div lookup failed: {e}", file=sys.stderr, flush=True)
 
   # 3. FOMC schedule
-  for d in FOMC_DATES_2026:
+  for d in FOMC_DATES:
     dt = datetime.fromisoformat(d)
     if now <= dt <= end:
       out.append({
