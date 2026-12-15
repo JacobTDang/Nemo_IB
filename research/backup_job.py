@@ -50,7 +50,8 @@ def check_source(path: pathlib.Path) -> None:
     except sqlite3.DatabaseError as exc:
         raise Refused(f"{path} fails PRAGMA quick_check: {exc}") from None
     if problems != ["ok"]:
-        raise Refused(f"{path} fails PRAGMA quick_check: {problems[0]}")
+        first = " ".join(problems[0].splitlines()[:3])[:200]
+        raise Refused(f"{path} fails PRAGMA quick_check: {first}")
 
 
 def backup_store(prefix: str, source: pathlib.Path,

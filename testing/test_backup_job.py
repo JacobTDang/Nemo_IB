@@ -121,13 +121,30 @@ def bad_missing(path):
     path.unlink()
 
 
-@pytest.mark.parametrize("damage", [bad_empty, bad_text, bad_corrupt, bad_missing],
-                         ids=lambda f: f.__name__)
+def bad_unused_pages(path):
+    """Opens, reads and copies without an error, but `quick_check` reports it."""
+    path.unlink()
+    make_db(path, rows=300)
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE INDEX idx ON t (body)")
+    conn.commit()
+    conn.execute("PRAGMA writable_schema = ON")
+    conn.execute("DELETE FROM sqlite_master WHERE name = 'idx'")
+    conn.commit()
+    conn.close()
+
+
+DAMAGE = [(bad_empty, "is empty"), (bad_text, "is not a SQLite file"),
+          (bad_corrupt, "quick_check"), (bad_unused_pages, "quick_check"),
+          (bad_missing, "is not there")]
+
+
+@pytest.mark.parametrize("damage, phrase", DAMAGE, ids=lambda v: getattr(v, "__name__", v))
 @pytest.mark.parametrize("which", ["news", "pit"])
-def test_a_bad_source_is_refused_before_any_copy_or_prune(stores, posts, capsys, which, damage):
+def test_a_bad_source_is_refused_before_any_copy_or_prune(stores, posts, capsys, which,
+                                                          damage, phrase):
     pit, news, backups = stores
     target = news if which == "news" else pit
-    other = pit if which == "news" else news
     backups.mkdir()
     for day in range(1, 16):
         make_db(backups / f"{which}-2026-11-{day:02d}.db")
@@ -140,7 +157,8 @@ def test_a_bad_source_is_refused_before_any_copy_or_prune(stores, posts, capsys,
         "no copy written and no older copy pruned for the bad store"
     other_name = "pit" if which == "news" else "news"
     assert f"{other_name}-2026-12-15.db" in kept, "the other store is still copied"
-    assert target.name in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert target.name in err and phrase in err
     assert posts and target.name in posts[0], "the #ops card names the file"
 
 
