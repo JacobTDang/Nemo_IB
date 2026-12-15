@@ -593,6 +593,9 @@ the poll log decides. A source covers a span when no two successful polls in the
 span are more than twice its interval apart. A read that requires a source with
 a gap raises `NoRecord`. It never returns an empty list.
 
+The container is `healthy` while every source has a successful poll in its last
+three intervals. `nemo services` shows it with the servers.
+
 A poll that fails is data. The recorder writes it to `run_log` and prints it. A
 source that fails three polls in a row posts one card to the #ops channel. The
 first good poll after that posts one more card. A poll that cannot read part of

@@ -561,3 +561,42 @@ def test_last_success_respects_known_at(store):
     polls(store, "gdelt", [0, 5])
     assert store.last_success("gdelt", known_at=at(3))["ended_at"] == \
         "2026-12-15T14:00:00.000000Z"
+
+
+# ------------------------------------------------------------- poll_health
+
+SOURCES = {"finnhub_general": 60.0, "gdelt": 900.0}
+
+
+def test_poll_health_reports_each_source_with_its_last_success(store):
+    polls(store, "finnhub_general", [0, 1, 2])
+    store.log_poll("gdelt", at(0), at(2.5), 4)
+    got = store.poll_health(SOURCES, at(3))
+    assert got["finnhub_general"] == {
+        "interval_s": 60.0, "last_success": "2026-12-15T14:02:00.000000Z", "stale": False}
+    assert got["gdelt"]["last_success"] == "2026-12-15T14:02:30.000000Z"
+    assert got["gdelt"]["stale"] is False
+
+
+def test_a_source_is_stale_after_exactly_more_than_three_intervals(store):
+    polls(store, "finnhub_general", [0])
+    assert store.poll_health({"finnhub_general": 60.0}, at(3))["finnhub_general"]["stale"] is False
+    late = store.poll_health({"finnhub_general": 60.0}, at(3) + timedelta(seconds=1))
+    assert late["finnhub_general"]["stale"] is True
+
+
+def test_a_source_never_polled_is_stale_with_no_last_success(store):
+    got = store.poll_health({"gdelt": 900.0}, at(1))
+    assert got["gdelt"] == {"interval_s": 900.0, "last_success": None, "stale": True}
+
+
+def test_failed_polls_do_not_keep_a_source_fresh(store):
+    polls(store, "finnhub_general", [0])
+    polls(store, "finnhub_general", [4, 5, 6], error="HTTP 500")
+    assert store.poll_health({"finnhub_general": 60.0}, at(6))["finnhub_general"]["stale"]
+
+
+def test_poll_health_ignores_polls_that_ended_after_now(store):
+    polls(store, "finnhub_general", [10])
+    got = store.poll_health({"finnhub_general": 60.0}, at(5))
+    assert got["finnhub_general"]["last_success"] is None

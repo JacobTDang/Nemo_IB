@@ -240,22 +240,17 @@ def create_app(store: NewsStore, *, token: Optional[str],
     def health(request: Request) -> JSONResponse:
         now = clock()
         try:
-            last = {name: store.last_success(name, now) for name in intervals}
+            polled = store.poll_health(intervals, now, within=HEALTH_INTERVALS)
         except sqlite3.Error as exc:
             return reply({"status": "unreadable",
                           "detail": f"{type(exc).__name__}: {exc}"}, 503, now)
-        stale = []
-        for name, interval in intervals.items():
-            row = last[name]
-            age = (now - datetime.fromisoformat(row["ended_at"])).total_seconds() \
-                if row else None
-            if age is None or age > HEALTH_INTERVALS * interval:
-                stale.append({"source": name, "interval_s": interval,
-                              "last_success": row["ended_at"] if row else None})
+        stale = [{"source": name, "interval_s": info["interval_s"],
+                  "last_success": info["last_success"]}
+                 for name, info in polled.items() if info["stale"]]
         if stale:
             return reply({"status": "stale", "stale": stale}, 503, now)
         return reply({"status": "ok",
-                      "sources": {n: row["ended_at"] for n, row in last.items()}},
+                      "sources": {n: i["last_success"] for n, i in polled.items()}},
                      200, now)
 
     app = Starlette(routes=[

@@ -86,3 +86,10 @@ def test_the_recorder_has_time_to_finish_a_poll_before_it_is_killed(recorder):
     """A GDELT poll is four requests five seconds apart, each with a time-out."""
     grace = recorder["stop_grace_period"]
     assert grace.endswith("s") and int(grace[:-1]) >= 30
+
+
+def test_the_recorder_is_healthy_only_while_every_source_is_being_polled(recorder):
+    check = recorder["healthcheck"]
+    assert check["test"] == ["CMD", "python", "-m", "news.recorder", "--health"]
+    assert int(check["start_period"].rstrip("s")) >= 120, \
+        "the first poll of every source, GDELT's spaced requests included"
