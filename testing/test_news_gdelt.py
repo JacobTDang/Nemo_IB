@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from news.sources import PartialFetch, SourceError, gdelt
+from news.sources import HttpStatusError, PartialFetch, SourceError, gdelt
 
 NOW = datetime(2026, 12, 15, 14, 15, tzinfo=timezone.utc)
 SINCE = NOW - timedelta(minutes=15)
@@ -49,6 +49,11 @@ def answers(**override):
 def test_the_source_is_polled_every_fifteen_minutes():
     source, = gdelt.SOURCES
     assert (source.name, source.interval_s) == ("gdelt", 900)
+
+
+def test_gdelt_is_an_optional_source():
+    source, = gdelt.SOURCES
+    assert source.optional is True
 
 
 def test_the_four_fixed_queries():
@@ -144,3 +149,154 @@ def test_the_timespan_grows_with_the_time_since_the_last_poll(minutes, timespan)
     fake = Fake(answers())
     fake.fetch(NOW - timedelta(minutes=minutes))
     assert fake.calls[0][1]["timespan"] == timespan
+
+
+# ------------------------------------------------------------ a 429 on every query
+
+URL = "api.gdeltproject.org/api/v2/doc/doc"
+
+
+def refused(status):
+    return HttpStatusError(status, f"{URL}: HTTP {status}")
+
+
+def test_a_429_on_every_query_is_a_rate_limit():
+    fake = Fake({q: refused(429) for q in gdelt.QUERIES})
+    with pytest.raises(gdelt.RateLimited) as raised:
+        fake.fetch()
+    assert isinstance(raised.value, PartialFetch) and raised.value.items == []
+    assert "429" in str(raised.value)
+    assert len(fake.calls) == 4, "every query is still asked"
+
+
+def test_a_429_on_some_queries_is_not_a_rate_limit():
+    answered = answers(**{
+        "tariff OR tariffs": refused(429),
+        '"gold price"': refused(429),
+        '"stock market" (selloff OR rally OR crash)': refused(500)})
+    with pytest.raises(PartialFetch) as raised:
+        Fake(answered).fetch()
+    assert not isinstance(raised.value, gdelt.RateLimited)
+
+
+def test_a_429_on_every_query_that_failed_is_not_a_rate_limit_while_one_succeeded():
+    answered = answers(**{q: refused(429) for q in gdelt.QUERIES[:3]})
+    with pytest.raises(PartialFetch) as raised:
+        Fake(answered).fetch()
+    assert not isinstance(raised.value, gdelt.RateLimited)
+
+
+class Source429:
+    """The GDELT fetch with a scripted answer per poll: `refused`, or an answer table."""
+
+    def __init__(self, script):
+        self.script = iter(script)
+        self.requests = 0
+
+    def get(self, url, *, params=None, headers=None, **kwargs):
+        self.requests += 1
+        answer = self.current[params["query"]]
+        if isinstance(answer, Exception):
+            raise answer
+        return json.dumps(answer).encode()
+
+    def __call__(self, since):
+        self.current = next(self.script)
+        return gdelt.fetch(since, get=self.get, sleep=lambda s: None, now=lambda: NOW)
+
+
+ALL_429 = {q: refused(429) for q in gdelt.QUERIES}
+OK = {q: {"articles": []} for q in gdelt.QUERIES}
+
+
+def poll(backoff):
+    """One poll: what it returned or the exception it raised."""
+    try:
+        return backoff(SINCE)
+    except SourceError as exc:
+        return exc
+
+
+def test_the_wait_doubles_from_fifteen_minutes_to_four_hours():
+    """Requests go out at polls 0, 1, 3, 7, 15, 31, 47: gaps of 1, 2, 4, 8 and
+    then 16 polls (15 min, 30, 60, 120, 240), and 240 minutes is the cap."""
+    inner = Source429([ALL_429] * 7)
+    backoff = gdelt.Backoff(inner)
+    asked = []
+    for number in range(48):
+        before = inner.requests
+        poll(backoff)
+        if inner.requests > before:
+            asked.append(number)
+    assert asked == [0, 1, 3, 7, 15, 31, 47]
+    assert inner.requests == 7 * 4
+
+
+def test_a_skipped_poll_raises_and_makes_no_request():
+    inner = Source429([ALL_429, ALL_429])
+    backoff = gdelt.Backoff(inner)
+    poll(backoff), poll(backoff)
+    before = inner.requests
+    skipped = poll(backoff)
+    assert type(skipped) is SourceError, "not a PartialFetch: it holds no items"
+    assert inner.requests == before
+    assert "gdelt" in str(skipped) and "skipped" in str(skipped)
+    assert "HTTP 429" in str(skipped)
+
+
+def test_a_skipped_poll_says_when_the_next_request_goes_out():
+    backoff = gdelt.Backoff(Source429([ALL_429] * 4))
+    refused_polls = 0
+    while refused_polls < 3:               # polls 0, 1 and 3 are asked; 2 is skipped
+        refused_polls += isinstance(poll(backoff), gdelt.RateLimited)
+    for minutes in (45, 30, 15):           # the third refusal: wait 60 minutes
+        assert f"next request in {minutes} min" in str(poll(backoff))
+    assert isinstance(poll(backoff), gdelt.RateLimited), "then it asks again"
+
+
+def test_a_success_ends_the_wait():
+    inner = Source429([ALL_429, ALL_429, OK, ALL_429, ALL_429])
+    backoff = gdelt.Backoff(inner)
+    poll(backoff), poll(backoff)          # polls 0 and 1: both refused
+    assert type(poll(backoff)) is SourceError   # poll 2: skipped
+    assert poll(backoff) == []                  # poll 3: asked again, answered
+    before = inner.requests
+    assert isinstance(poll(backoff), gdelt.RateLimited)   # poll 4: one refusal
+    assert inner.requests == before + 4
+    assert isinstance(poll(backoff), gdelt.RateLimited), \
+        "after a success the first refusal waits one poll, not four"
+
+
+def test_a_failure_that_is_not_a_429_on_every_query_ends_the_wait():
+    mixed = {**ALL_429, "tariff OR tariffs": refused(500)}
+    inner = Source429([ALL_429, ALL_429, mixed, ALL_429])
+    backoff = gdelt.Backoff(inner)
+    poll(backoff), poll(backoff)
+    assert type(poll(backoff)) is SourceError   # skipped
+    got = poll(backoff)
+    assert isinstance(got, PartialFetch) and not isinstance(got, gdelt.RateLimited)
+    before = inner.requests
+    assert isinstance(poll(backoff), gdelt.RateLimited), "asked again at once"
+    assert inner.requests == before + 4
+
+
+def test_an_error_that_is_not_a_source_error_is_a_bug_and_propagates():
+    def broken(since):
+        raise KeyError("typo")
+
+    with pytest.raises(KeyError):
+        gdelt.Backoff(broken)(SINCE)
+
+
+def test_each_backoff_keeps_its_own_count():
+    first, second = Source429([ALL_429] * 2), Source429([ALL_429] * 2)
+    a, b = gdelt.Backoff(first), gdelt.Backoff(second)
+    poll(a), poll(a)
+    poll(b)
+    assert type(poll(a)) is SourceError
+    assert isinstance(poll(b), gdelt.RateLimited), "b is on its first refusal"
+
+
+def test_the_registered_source_backs_off():
+    source, = gdelt.SOURCES
+    assert isinstance(source.fetch, gdelt.Backoff)

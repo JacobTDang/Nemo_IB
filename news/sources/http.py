@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from news.sources import SourceError
+from news.sources import HttpStatusError, SourceError
 
 TIMEOUT_S = 20.0
 GENERIC_USER_AGENT = "Nemo news-recorder"
@@ -62,5 +62,6 @@ def get(url: str, *, params: Optional[Mapping[str, str]] = None,
     except httpx.HTTPError as exc:
         raise SourceError(f"{_where(url)}: {type(exc).__name__}") from None
     if response.status_code != 200:
-        raise SourceError(f"{_where(url)}: HTTP {response.status_code}")
+        raise HttpStatusError(response.status_code,
+                              f"{_where(url)}: HTTP {response.status_code}")
     return response.content

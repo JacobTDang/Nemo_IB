@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 from news.classifier import GroqClassifier, ProviderError, classifier_mode, label_item
-from news.sources import PartialFetch, Source, SourceError, all_sources
+from news.sources import PartialFetch, Source, SourceError, all_sources, optional_names
 from news.store import LIVE_WINDOW, NewsStore, _as_datetime, iso_utc, utc_now
 from research import discord_post
 
@@ -335,13 +335,18 @@ def _post_to_ops(payload: dict) -> None:
 
 
 def check_health(*, now: Callable[[], datetime] = utc_now) -> int:
-    """The container healthcheck: 0 when every source polled within 3 intervals.
+    """The container healthcheck: 0 unless a required source is stale.
+
+    A source is stale when it has no successful poll in the last 3 intervals.
+    A stale optional source (GDELT) is printed as degraded and the exit is still
+    0, so the container stays healthy and the log still says what is wrong.
 
     Reads `news.db` read-only and needs none of the keys the recorder starts
     with, so it answers the same way in the recorder's own container at any time.
     """
     store = NewsStore.from_env(readonly=True)
     intervals = {s.name: s.interval_s for s in all_sources()}
+    optional = optional_names()
     try:
         health = store.poll_health(intervals, now())
     except sqlite3.Error as exc:
@@ -349,9 +354,10 @@ def check_health(*, now: Callable[[], datetime] = utc_now) -> int:
         return 1
     stale = {name: info for name, info in health.items() if info["stale"]}
     for name, info in stale.items():
-        _warn(f"{name}: no successful poll in the last {3 * info['interval_s']:.0f} "
-              f"seconds (last: {info['last_success']})")
-    return 1 if stale else 0
+        kind = "degraded: optional source " if name in optional else ""
+        _warn(f"{kind}{name}: no successful poll in the last "
+              f"{3 * info['interval_s']:.0f} seconds (last: {info['last_success']})")
+    return 1 if any(name not in optional for name in stale) else 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -360,7 +366,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         description="Record news headlines into news.db until stopped.")
     parser.add_argument(
         "--health", action="store_true",
-        help="exit 0 when every source polled within three intervals, else 1; "
+        help="exit 0 when every required source polled within three intervals, "
+             "else 1; a stale optional source is printed and still exits 0; "
              "for the container healthcheck")
     args = parser.parse_args(argv)
     if args.health:

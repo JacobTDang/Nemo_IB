@@ -9,7 +9,8 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from news.sources import PartialFetch, SourceError, collect
+from news.sources import (HttpStatusError, PartialFetch, SourceError, all_sources,
+                          collect, optional_names)
 from news.sources import http
 from news.store import RawItem
 
@@ -41,6 +42,15 @@ def test_a_status_other_than_200_raises_and_names_it(status):
                  transport=transport(lambda r: httpx.Response(status)))
     assert "example.com/feed.xml" in str(raised.value)
     assert "SECRET" not in str(raised.value), "a query string can hold a key"
+
+
+@pytest.mark.parametrize("status", [403, 429, 500])
+def test_a_refusal_carries_its_status_code(status):
+    with pytest.raises(HttpStatusError) as raised:
+        http.get("https://example.com/feed.xml",
+                 transport=transport(lambda r: httpx.Response(status)))
+    assert raised.value.status == status
+    assert isinstance(raised.value, SourceError)
 
 
 def test_a_transport_error_raises_without_the_exception_text():
@@ -95,3 +105,17 @@ def test_collect_does_not_hide_a_programming_error():
 
     with pytest.raises(AttributeError):
         collect([{"title": "a"}], broken, what="test")
+
+
+# ------------------------------------------------------------------- optional
+
+def test_a_source_is_required_unless_it_says_otherwise():
+    from news.sources import Source
+
+    assert Source("a", 60, lambda since: []).optional is False
+
+
+def test_only_gdelt_is_optional():
+    """The trading reader requires the other four and never GDELT."""
+    assert {s.name for s in all_sources() if s.optional} == {"gdelt"}
+    assert optional_names() == frozenset({"gdelt"})

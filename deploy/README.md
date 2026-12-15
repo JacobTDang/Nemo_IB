@@ -1131,6 +1131,22 @@ recorded.
 every minute, and `gdelt` every fifteen minutes. Each poll writes one row to
 `run_log`, whether it worked or not. A failed poll prints its error to the log.
 
+`gdelt` is the one **optional** source: a reader can do without it (the trading
+reader requires `finnhub_general`, `edgar_8k` and `rss:fed-press`), and GDELT
+can answer HTTP 429 to every request from one address for hours. Each source
+carries an `optional` flag in `news/sources/__init__.py`, and `/health` and
+`--health` read it (see "How to check it" below).
+
+**GDELT backoff.** A GDELT poll is four queries. When all four get HTTP 429, the
+recorder stops asking for a while. The wait before the next request is 15
+minutes (the next poll), then 30, 60, 120 and at most 240 minutes. A poll inside
+the wait makes no request. It writes a `run_log` row with `items` 0 and an error
+text that starts `SourceError: gdelt: poll skipped`, and it prints the same
+text. No skipped poll is a success, so `coverage` shows the gap as it is. Any
+poll that is not refused with 429 on every query sets the wait back to 15
+minutes. The wait is in memory: a restart asks again at once, with one poll of
+four requests.
+
 **Labels.** One more thread in the same process labels every item that has no
 label, from its headline alone, through Groq (`llama-3.1-8b-instant`, at most
 25 requests a minute). A label holds an impact (`high`, `medium` or `low`), the
@@ -1196,14 +1212,19 @@ with the source name and the last error. One green card on its first good poll
 after that. A card that Discord refuses is printed to the log and sent again at
 the next poll, so an outage in Discord delays a card and never drops it. A
 restart in the middle of an outage does not post a second red card: the
-recorder reads the run log to see how many polls had already failed.
+recorder reads the run log to see how many polls had already failed. A source
+that stays down posts that one red card and no more: the skipped polls of the
+GDELT backoff are failed polls, and they add no card.
 
 **How to check it.** `docker compose ps` and `nemo services` show the recorder as
-`healthy` while every source has a successful poll in its last three intervals.
-The check is `python -m news.recorder --health`. It exits 1 and prints the stale
-sources to stderr, so `docker inspect --format '{{json .State.Health}}' nemo-news-recorder`
-shows which one. A recorder that is running and not recording is `unhealthy`; it is not
-restarted on its own. To see every source's last poll:
+`healthy` while every required source has a successful poll in its last three
+intervals. The check is `python -m news.recorder --health`. It exits 1 when a
+required source is stale. It prints every stale source to stderr, so
+`docker inspect --format '{{json .State.Health}}' nemo-news-recorder` shows which
+one. When only an optional source (`gdelt`) is stale, it exits 0 and prints a line
+that starts `degraded: optional source`, so the container stays `healthy` and the
+log still says what is wrong. A recorder that is running and not recording is
+`unhealthy`; it is not restarted on its own. To see every source's last poll:
 
 ```bash
 docker compose --env-file ../.env exec news-recorder python -c "
@@ -1257,14 +1278,31 @@ timezone is refused too. The API never guesses a zone.
 | `GET /news` | `from`, `to`, `known_at`, `require`; optional `min_impact`, `markets`, `classifier_version`, `live_only` | Items recorded in the span and by `known_at`, oldest first, each with its newest visible label, and the coverage of every source |
 | `GET /news/labels` | `after`, `since`, `require`; optional `min_impact`, `markets`, `classifier_version`, `live_only`, `limit` | Labels with an id above `after`, in id order, each with its item. `more`, `next_after`, the coverage of every source from `since` to now, and `last_item_recorded_at` and `last_labelled_at` |
 | `GET /news/coverage` | `from`, `to` | Per source: interval, polls, gaps |
-| `GET /health` | nothing, and no token | 200 when every source has a successful poll in its last three intervals, else 503 naming the stale sources. When the database cannot be read, 503 with the fixed body `{"status": "unreadable"}` with `known_at` and `classifier`; the cause goes to the log only |
+| `GET /health` | nothing, and no token | See "`/health` answers" below |
+
+**`/health` answers.** A source is stale when it has no successful poll in its
+last three intervals. A failed poll never keeps a source fresh.
+
+| Status | `status` | When | Body |
+|---|---|---|---|
+| 200 | `ok` | No source is stale | `sources`: each source and its last successful poll |
+| 200 | `degraded` | Only optional sources (`gdelt`) are stale | `stale` and `sources` |
+| 503 | `stale` | A required source is stale | `stale` only |
+| 503 | `unreadable` | The database cannot be read | `known_at` and `classifier` only; the cause goes to the log only |
+
+Each entry of `stale` has `source`, `interval_s`, `last_success` (`null` when the
+source never had one) and `optional`. A 503 `stale` lists every stale source, the
+optional ones too, so the list is complete. The container healthcheck passes on
+200, so a `degraded` API is `healthy`: the status and the list in the body are
+where to see it, and `docker inspect` shows that body. Every answer carries
+`known_at` and `classifier`.
 
 `require` is a comma-separated list of sources the caller cannot do without, for
 example `finnhub_general,edgar_8k,rss:fed-press`. It is required, and an unknown
 name is a 400. A required source with a gap in the span makes the answer **409**,
 with the source and the gap. It is never an empty list. A source that is not
-required is reported in `coverage` and never blocks. GDELT is slow and fails
-often, so a caller should not require it.
+required is reported in `coverage` and never blocks. GDELT is optional, slow and
+fails often, so a caller should not require it.
 
 `/news/labels` is the live feed. The caller keeps the last label id it stored
 and sends it as `after`. `since` is the `known_at` of its previous call, so the

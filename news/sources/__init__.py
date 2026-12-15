@@ -13,16 +13,24 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable, Iterable, List, Sequence
+from typing import Any, Callable, FrozenSet, Iterable, List, Sequence
 
 from news.store import RawItem
 
-__all__ = ["RawItem", "Source", "SourceError", "PartialFetch", "collect",
-           "all_sources"]
+__all__ = ["RawItem", "Source", "SourceError", "HttpStatusError", "PartialFetch",
+           "collect", "all_sources", "optional_names"]
 
 
 class SourceError(RuntimeError):
     """A source could not be read. The message names the source, not a secret."""
+
+
+class HttpStatusError(SourceError):
+    """A server answered with a status other than 200. `status` holds it."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
 
 
 class PartialFetch(SourceError):
@@ -39,12 +47,17 @@ class Source:
 
     `check` raises when a credential the source needs is missing, so the
     recorder refuses to start instead of failing every poll.
+
+    An `optional` source is one a reader can do without. While only optional
+    sources are stale, `/health` and the recorder's `--health` check stay
+    healthy and say "degraded". A stale source that is not optional is a fault.
     """
 
     name: str
     interval_s: int
     fetch: Callable[[datetime], List[RawItem]]
     check: Callable[[], None] = lambda: None
+    optional: bool = False
 
 
 def collect(entries: Iterable[Any], parse: Callable[[Any], RawItem], *,
@@ -76,3 +89,8 @@ def all_sources() -> List[Source]:
 
     return [*finnhub_general.SOURCES, *rss.SOURCES, *edgar_8k.SOURCES,
             *gdelt.SOURCES]
+
+
+def optional_names() -> FrozenSet[str]:
+    """The names of the sources that are optional."""
+    return frozenset(s.name for s in all_sources() if s.optional)

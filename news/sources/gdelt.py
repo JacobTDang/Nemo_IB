@@ -9,6 +9,13 @@ raises `PartialFetch` after all four have been asked.
 GDELT answers a rate-limit refusal with a 200 and plain text, so a body that is
 not JSON is a failed query. A query with no matches answers `{}`, which is zero
 articles and not an error.
+
+GDELT can also answer HTTP 429 to every request from one address, for hours. A
+poll in which every query got 429 raises `RateLimited`. `Backoff` then skips the
+polls that follow, so the recorder stops asking while it is refused: the wait
+between requests is 15 minutes, then 30, 60, 120 and 240, and stays at 240. Each
+skipped poll raises `SourceError`, so the recorder logs it as a failed poll.
+GDELT is an optional source: a reader does not need it.
 """
 from __future__ import annotations
 
@@ -18,7 +25,8 @@ import time
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Tuple
 
-from news.sources import PartialFetch, RawItem, Source, SourceError, collect
+from news.sources import (HttpStatusError, PartialFetch, RawItem, Source, SourceError,
+                          collect)
 from news.sources import http
 from news.store import utc_now
 
@@ -27,12 +35,18 @@ INTERVAL_S = 900
 URL = "https://api.gdeltproject.org/api/v2/doc/doc"
 SPACING_S = 5.0
 MAXRECORDS = 100
+BACKOFF_MAX_S = 4 * 3600
+TOO_MANY_REQUESTS = 429
 QUERIES = (
     '"Federal Reserve" OR FOMC',
     "tariff OR tariffs",
     '"gold price"',
     '"stock market" (selloff OR rally OR crash)',
 )
+
+
+class RateLimited(PartialFetch):
+    """Every query of a poll got HTTP 429. The poll holds no items."""
 
 
 def _timespan(since: datetime, now: datetime) -> str:
@@ -77,6 +91,7 @@ def fetch(since: datetime, *, get: Callable[..., bytes] = http.get,
     timespan = _timespan(since, now())
     seen: Dict[Tuple[str, str], RawItem] = {}
     failures: List[str] = []
+    refusals = 0
     for number, query in enumerate(QUERIES):
         if number:
             sleep(SPACING_S)
@@ -88,14 +103,57 @@ def fetch(since: datetime, *, get: Callable[..., bytes] = http.get,
         except SourceError as exc:
             found = []
             failures.append(f"{query}: {exc}")
+            if isinstance(exc, HttpStatusError) and exc.status == TOO_MANY_REQUESTS:
+                refusals += 1
         for item in found:
             seen.setdefault((item.url, item.headline), item)
     items = list(seen.values())
     if failures:
-        raise PartialFetch(
+        raised = RateLimited if refusals == len(QUERIES) else PartialFetch
+        raise raised(
             items, f"{NAME}: {len(failures)} of {len(QUERIES)} queries failed; "
                    + " | ".join(failures))
     return items
 
 
-SOURCES = (Source(NAME, INTERVAL_S, fetch),)
+class Backoff:
+    """Wraps `fetch`: after a poll that was refused with 429, skip some polls.
+
+    The wait before the next request is `INTERVAL_S` after the first such poll,
+    then double for each one that follows, up to `BACKOFF_MAX_S`. The recorder
+    polls every `INTERVAL_S`, so the wait is a number of polls to skip, and no
+    clock is read. A skipped poll makes no request and raises `SourceError`.
+
+    Any poll that is not refused with 429 on every query ends the wait: a
+    success, and also a failure of another kind, because GDELT then answered
+    something other than 429. A bug in the wrapped fetch propagates and leaves
+    the count as it was.
+    """
+
+    def __init__(self, fetch: Callable[[datetime], List[RawItem]]):
+        self._fetch = fetch
+        self._refusals = 0
+        self._skip = 0
+
+    def __call__(self, since: datetime) -> List[RawItem]:
+        if self._skip:
+            minutes = self._skip * INTERVAL_S // 60
+            self._skip -= 1
+            raise SourceError(
+                f"{NAME}: poll skipped, backing off after HTTP 429 on every "
+                f"query; next request in {minutes} min")
+        try:
+            items = self._fetch(since)
+        except RateLimited:
+            self._refusals += 1
+            wait_s = min(BACKOFF_MAX_S, INTERVAL_S * 2 ** min(self._refusals - 1, 16))
+            self._skip = wait_s // INTERVAL_S - 1
+            raise
+        except SourceError:
+            self._refusals = 0
+            raise
+        self._refusals = 0
+        return items
+
+
+SOURCES = (Source(NAME, INTERVAL_S, Backoff(fetch), optional=True),)
