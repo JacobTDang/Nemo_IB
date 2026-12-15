@@ -40,7 +40,7 @@ ENV_EXAMPLE = REPO / ".env.example"
 
 # Packages that ship in the image. Anything else is a dependency, and a
 # dependency reading an environment variable is not this file's business.
-FIRST_PARTY = {"tools", "research", "agent", "state", "knowledge"}
+FIRST_PARTY = {"tools", "research", "agent", "state", "knowledge", "news"}
 
 # Keys set on a service ahead of the code that would read them.
 #
@@ -307,8 +307,11 @@ def test_each_service_gets_the_webhooks_of_the_channels_its_job_posts_to(service
         JOB_CHANNELS, OPS_SETTING, SIGNALS_SETTING)
 
     setting = {"ops": OPS_SETTING, "signals": SIGNALS_SETTING}
-    # research-notify posts a cron failure for any job, to #ops.
-    channels = {**JOB_CHANNELS, "research-notify": ("ops",)}
+    # research-notify posts a cron failure for any job, to #ops. news-recorder
+    # is a service, not a scheduled job, so it is not in JOB_CHANNELS (every
+    # entry there is a job `test_discord_wiring` runs); it posts only to #ops.
+    channels = {**JOB_CHANNELS, "research-notify": ("ops",),
+                "news-recorder": ("ops",)}
     for name, service in services.items():
         held = _declared(service) & set(setting.values())
         expected = {setting[channel] for channel in channels.get(name, ())}

@@ -52,6 +52,11 @@ COPY tools/preearnings/ ./tools/preearnings/
 # same pinned versions, and running it anywhere else means maintaining a second
 # environment that has to stay in step with this one.
 COPY research/ ./research/
+# The news recorder and its adapters (`python -m news.recorder`). An always-on
+# service, not a batch job. The adapters live here because the image ships
+# neither `daemons/` nor `agent/`: they fetch with httpx and parse feeds with
+# lxml, both already in the server group, so no dependency is added for them.
+COPY news/ ./news/
 # Only the three agent modules the servers reach. Retiring the
 # LangGraph/OpenRouter layer (issue #63) removed workflows/ and twelve
 # *_Agent.py files, so this list is no longer holding back LangGraph and
@@ -87,9 +92,10 @@ import importlib;\
 mods=['tools.mcp_http','tools.news_agregator.fred_server','tools.news_agregator.finnhub_server',\
 'tools.web_search_server.web_search','tools.financial_modeling_engine.analysis_tools',\
 'tools.altdata_server.server','tools.response_meta','tools.manifest',\
-'tools.filing_cache','tools.ticker'];\
+'tools.filing_cache','tools.ticker','news.recorder','news.sources.finnhub_general',\
+'news.sources.rss','news.sources.edgar_8k','news.sources.gdelt'];\
 [importlib.import_module(m) for m in mods];\
-print('all 5 data-source servers and the HTTP transport import')"
+print('all 5 data-source servers, the HTTP transport and the news recorder import')"
 
 # Default to the simplest server; compose overrides this per service.
 CMD ["python", "-m", "tools.news_agregator.fred_server", "server"]
@@ -168,6 +174,7 @@ WORKDIR /app
 COPY --from=base /app/.venv /app/.venv
 COPY --from=base /app/tools /app/tools
 COPY --from=base /app/research /app/research
+COPY --from=base /app/news /app/news
 COPY --from=base /app/agent /app/agent
 COPY --from=base /app/common /app/common
 COPY --from=base /app/state /app/state

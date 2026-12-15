@@ -28,21 +28,22 @@ STDLIB = set(sys.stdlib_module_names)
 MODULE_TO_DISTRIBUTION = {
     "aiohttp": "aiohttp", "bs4": "beautifulsoup4", "ddgs": "ddgs",
     "dotenv": "python-dotenv", "edgar": "edgartools", "httpx": "httpx",
-    "mcp": "mcp", "numpy": "numpy", "pandas": "pandas",
+    "lxml": "lxml", "mcp": "mcp", "numpy": "numpy", "pandas": "pandas",
     "pdfplumber": "pdfplumber", "requests": "requests",
     "trafilatura": "trafilatura", "yfinance": "yfinance",
 }
 
 # The packages the image copies in. Kept in step with the Dockerfile's COPY.
 SHIPPED = ["tools/altdata_server", "tools/news_agregator",
-           "tools/web_search_server", "tools/financial_modeling_engine"]
+           "tools/web_search_server", "tools/financial_modeling_engine",
+           "news"]
 
 # Our own top-level packages, which are not distributions and are not installed
 # -- the image gets them by COPY, one line each, which is a separate way to be
 # absent. `test_every_first_party_package_a_server_imports_is_copied_in` below
 # is the check for that half; this set is only "not something pip installs".
 FIRST_PARTY = {"tools", "agent", "state", "daemons", "data", "testing",
-               "common", "research", "knowledge"}
+               "common", "research", "knowledge", "news"}
 
 
 def _server_group() -> set:

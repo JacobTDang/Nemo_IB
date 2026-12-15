@@ -954,6 +954,47 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # The news record: headlines from Finnhub, the Fed and White House feeds,
+  # EDGAR 8-Ks and GDELT, each stamped with the moment it was recorded. Always
+  # on, and not under the `sync` profile, so `up -d` starts it. The record only
+  # grows forward from the day it starts; a missed hour cannot be fetched
+  # back, so the service restarts on any crash and posts to #ops when a source
+  # stays down three polls in a row.
+  #
+  #   docker compose --env-file ../.env up -d news-recorder
+  #   docker compose --env-file ../.env logs --tail 50 news-recorder
+  #
+  # The keys are the ones its sources read: SEC_EMAIL and NAME for EDGAR,
+  # FINNHUB_API_KEY for Finnhub, and the ops webhook for the cards. It refuses
+  # to start if any of the three is empty. `news.db` sits on research-data
+  # beside `pit.db`, and research-backup copies both.
+  news-recorder:
+    image: ${NEMO_IMAGE:-nemo-data:local}
+    container_name: nemo-news-recorder
+    restart: unless-stopped
+    mem_limit: 384m
+    # A GDELT poll is four requests five seconds apart. Give the poll in
+    # flight time to finish its write before the container is killed.
+    stop_grace_period: 30s
+    entrypoint: ["python", "-m", "news.recorder"]
+    environment:
+      <<: *clock-env
+      NEMO_NEWS_DB: /app/data/news.db
+      SEC_EMAIL: ${SEC_EMAIL:-}
+      NAME: ${NAME:-}
+      FINNHUB_API_KEY: ${FINNHUB_API_KEY:-}
+      NEMO_DISCORD_OPS_WEBHOOK_URL: ${NEMO_DISCORD_OPS_WEBHOOK_URL:-}
+    volumes:
+      - research-data:/app/data
+    tmpfs:
+      - /root/.edgar:rw,size=16m
+      - /app/db_cache:rw,size=16m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   # Survives `docker compose down` and container replacement. Back it up the
   # way you would any database: the contents are reconstructible from the
@@ -962,6 +1003,6 @@ volumes:
   # The record that cannot be rebuilt. congress-data is reconstructible from
   # the public filings at the cost of re-reading them; this one is not
   # reconstructible at any cost, because it is a record of what was known on a
-  # date. research-backup above copies it nightly; see deploy/README.md for the
-  # restore.
+  # date. research-backup above copies it nightly, `pit.db` and `news.db`; see
+  # deploy/README.md for the restore.
   research-data:
