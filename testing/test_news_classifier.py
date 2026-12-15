@@ -1,0 +1,313 @@
+"""The Groq impact classifier: a thin httpx client, its limiter, and its labels.
+
+No network: every request goes to a stub transport. Responses are made up in
+the shape of Groq's OpenAI-compatible chat completions.
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+
+import httpx
+import pytest
+
+from news import classifier as clf
+from news.store import NewsStore, RawItem
+
+T0 = datetime(2026, 12, 15, 14, 0, tzinfo=timezone.utc)
+KEY = "gsk_test_key_do_not_print_1234567890"
+
+
+def completion(content):
+    return {"choices": [{"message": {"role": "assistant", "content": content}}]}
+
+
+def reply(payload, status=200):
+    body = payload if isinstance(payload, (bytes, str)) else json.dumps(payload)
+    return httpx.Response(status, content=body if isinstance(body, bytes) else body.encode())
+
+
+class Wire:
+    """A stub transport that answers from a queue and records each request."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.requests = []
+
+    def __call__(self, request):
+        self.requests.append(request)
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    @property
+    def transport(self):
+        return httpx.MockTransport(self)
+
+    def body(self, n=0):
+        return json.loads(self.requests[n].content)
+
+
+class OpenLimiter:
+    def __init__(self):
+        self.calls = 0
+
+    def acquire(self):
+        self.calls += 1
+
+
+def make(wire, **kwargs):
+    kwargs.setdefault("limiter", OpenLimiter())
+    return clf.GroqClassifier(clf.Secret(KEY), transport=wire.transport, **kwargs)
+
+
+GOOD = completion(json.dumps({"impact": "high", "markets": ["MNQ", "MGC"]}))
+
+
+# ------------------------------------------------------------------ classify
+
+def test_a_valid_reply_becomes_an_impact_and_normalised_markets():
+    wire = Wire(reply(completion('{"impact": "High", "markets": ["mnq", "MGC", "aapl", "MNQ"]}')))
+    result = make(wire).classify("Fed cuts rates by 50 basis points")
+    assert result.impact == "high"
+    assert result.markets == ["MNQ", "MGC", "AAPL"], "upper-cased, de-duplicated, in order"
+
+
+def test_an_empty_markets_list_is_valid():
+    wire = Wire(reply(completion('{"impact": "low", "markets": []}')))
+    assert make(wire).classify("Local bakery wins award").markets == []
+
+
+def test_the_request_is_one_chat_completion_in_json_mode_with_the_headline_only():
+    wire = Wire(reply(GOOD))
+    make(wire).classify("Tariffs on chips rise to 25 percent")
+    request = wire.requests[0]
+    assert str(request.url) == "https://api.groq.com/openai/v1/chat/completions"
+    assert request.headers["authorization"] == f"Bearer {KEY}"
+    body = wire.body()
+    assert body["model"] == clf.MODEL
+    assert body["response_format"] == {"type": "json_object"}
+    assert body["temperature"] == 0
+    system, user = body["messages"]
+    assert system == {"role": "system", "content": clf.PROMPT}
+    assert user["role"] == "user" and "Tariffs on chips rise to 25 percent" in user["content"]
+
+
+@pytest.mark.parametrize("content", [
+    "", "not json", "[]", "null", '"high"',
+    '{"markets": ["MNQ"]}',
+    '{"impact": "critical", "markets": []}',
+    '{"impact": "unlabelled", "markets": []}',
+    '{"impact": "high"}',
+    '{"impact": "high", "markets": "MNQ"}',
+    '{"impact": "high", "markets": [1, 2]}',
+    '{"impact": "high", "markets": ["not a ticker!"]}',
+    '{"impact": "high", "markets": ["WAYTOOLONGTICKERSYMBOL"]}',
+    '{"properties": {"impact": {"type": "string"}}, "title": "x"}',
+])
+def test_output_that_does_not_match_the_schema_raises(content):
+    wire = Wire(reply(completion(content)))
+    with pytest.raises(clf.ClassifierError):
+        make(wire).classify("anything")
+
+
+@pytest.mark.parametrize("payload", [{}, {"choices": []}, {"choices": [{}]},
+                                     {"choices": [{"message": {}}]}, [],
+                                     {"choices": [{"message": {"content": None}}]}])
+def test_a_response_that_is_not_a_completion_raises(payload):
+    with pytest.raises(clf.ClassifierError):
+        make(Wire(reply(payload))).classify("x")
+
+
+def test_a_body_that_is_not_json_raises():
+    with pytest.raises(clf.ClassifierError, match="not JSON"):
+        make(Wire(reply(b"<html>bad gateway</html>"))).classify("x")
+
+
+@pytest.mark.parametrize("status", [401, 429, 500, 503])
+def test_an_http_error_raises_with_the_status_and_never_the_key(status):
+    echo = {"error": {"message": f"Invalid API Key {KEY}", "type": "x"}}
+    with pytest.raises(clf.ClassifierError, match=str(status)) as raised:
+        make(Wire(reply(echo, status))).classify("x")
+    assert KEY not in str(raised.value)
+
+
+def test_a_transport_failure_raises_with_its_type_only():
+    wire = Wire(httpx.ConnectError(f"cannot connect with {KEY}"))
+    with pytest.raises(clf.ClassifierError, match="ConnectError") as raised:
+        make(wire).classify("x")
+    assert KEY not in str(raised.value)
+
+
+def test_every_request_goes_through_the_limiter():
+    limiter = OpenLimiter()
+    wire = Wire(reply(GOOD))
+    c = make(wire, limiter=limiter)
+    c.classify("a")
+    c.classify("b")
+    assert limiter.calls == 2
+
+
+# --------------------------------------------------------------------- key
+
+def test_a_missing_key_raises_naming_it(monkeypatch):
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="GROQ_API_KEY"):
+        clf.GroqClassifier.from_env()
+
+
+def test_a_blank_key_raises_naming_it(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "   ")
+    with pytest.raises(RuntimeError, match="GROQ_API_KEY"):
+        clf.GroqClassifier.from_env()
+
+
+def test_the_key_never_shows_in_a_repr(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", KEY)
+    c = clf.GroqClassifier.from_env()
+    assert KEY not in repr(c) and KEY not in str(vars(c))
+
+
+# ------------------------------------------------------------------ versions
+
+def test_the_version_is_a_hash_of_the_prompt_and_the_model():
+    a = clf.version_of("prompt one", "model-a")
+    assert a == clf.version_of("prompt one", "model-a")
+    assert a != clf.version_of("prompt two", "model-a")
+    assert a != clf.version_of("prompt one", "model-b")
+    assert len(a) == 12 and all(ch in "0123456789abcdef" for ch in a)
+
+
+def test_a_classifier_carries_its_name_and_version():
+    c = make(Wire(reply(GOOD)))
+    assert c.name == f"groq:{clf.MODEL}"
+    assert c.version == clf.version_of(clf.PROMPT, clf.MODEL)
+    other = make(Wire(reply(GOOD)), prompt="a different prompt")
+    assert other.version != c.version
+
+
+def test_the_prompt_names_the_two_markets_and_the_unlabelled_rule():
+    assert "MNQ" in clf.PROMPT and "MGC" in clf.PROMPT
+    assert "JSON" in clf.PROMPT
+
+
+# ------------------------------------------------------------------- limiter
+
+class FakeTime:
+    def __init__(self):
+        self.now = 0.0
+        self.slept = []
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+def test_the_limiter_allows_twenty_five_calls_a_minute_then_waits():
+    assert clf.RPM == 25
+    t = FakeTime()
+    limiter = clf.RateLimiter(clock=t.clock, sleep=t.sleep)
+    for _ in range(25):
+        limiter.acquire()
+    assert t.slept == []
+    limiter.acquire()
+    assert t.slept == [60.0], "the 26th waits for the first to leave the window"
+
+
+def test_the_limiter_forgets_calls_older_than_the_window():
+    t = FakeTime()
+    limiter = clf.RateLimiter(max_calls=2, window=60.0, clock=t.clock, sleep=t.sleep)
+    limiter.acquire()
+    t.now = 30.0
+    limiter.acquire()
+    t.now = 61.0
+    limiter.acquire()
+    assert t.slept == []
+    limiter.acquire()
+    assert t.slept == [29.0]
+
+
+# ------------------------------------------------------------------ labelling
+
+@pytest.fixture
+def store(tmp_path):
+    news = NewsStore(tmp_path / "news.db")
+    news.init_schema()
+    news.record([RawItem(source="finnhub_general", source_id="1",
+                         headline="Fed holds rates", url="u")], recorded_at=T0)
+    return news
+
+
+def item_of(store):
+    return store.items(T0, T0, T0 + timedelta(hours=1), require={})[0]
+
+
+def label_of(store):
+    return store.items(T0, T0, T0 + timedelta(hours=1), require={},
+                       live_only=False)[0]["label"]
+
+
+def test_a_good_reply_writes_a_label_with_its_classifier_and_version(store):
+    wire = Wire(reply(GOOD))
+    c = make(wire)
+    clf.label_item(store, c, item_of(store), now=lambda: T0 + timedelta(minutes=1))
+    label = label_of(store)
+    assert label["impact"] == "high" and label["markets"] == ["MNQ", "MGC"]
+    assert label["classifier"] == c.name and label["classifier_version"] == c.version
+    assert label["error"] is None and label["live"] is True
+    assert len(wire.requests) == 1
+
+
+def test_a_bad_reply_is_retried_once_and_the_second_is_kept(store):
+    wire = Wire(reply(completion("not json")), reply(GOOD))
+    clf.label_item(store, make(wire), item_of(store), now=lambda: T0)
+    assert len(wire.requests) == 2
+    assert label_of(store)["impact"] == "high"
+
+
+def test_two_bad_replies_write_unlabelled_with_the_error_never_low(store):
+    wire = Wire(reply(completion('{"impact": "critical", "markets": []}')))
+    clf.label_item(store, make(wire), item_of(store), now=lambda: T0)
+    assert len(wire.requests) == 2
+    label = label_of(store)
+    assert label["impact"] == "unlabelled" and label["markets"] == []
+    assert "critical" in label["error"] or "impact" in label["error"]
+
+
+def test_two_http_failures_write_unlabelled_with_the_status(store):
+    wire = Wire(reply({"error": {"message": "overloaded"}}, 503))
+    clf.label_item(store, make(wire), item_of(store), now=lambda: T0)
+    label = label_of(store)
+    assert label["impact"] == "unlabelled" and "503" in label["error"]
+
+
+def test_the_unlabelled_error_is_printed(store, capsys):
+    wire = Wire(reply({"error": {"message": "overloaded"}}, 503))
+    clf.label_item(store, make(wire), item_of(store), now=lambda: T0)
+    assert "503" in capsys.readouterr().err
+
+
+def test_a_store_failure_is_not_swallowed(store):
+    class Broken(NewsStore):
+        def label(self, *a, **k):
+            raise RuntimeError("disk full")
+
+    broken = Broken(store.path)
+    with pytest.raises(RuntimeError, match="disk full"):
+        clf.label_item(broken, make(Wire(reply(GOOD))), item_of(store), now=lambda: T0)
+
+
+def test_an_unexpected_exception_in_the_client_is_not_swallowed(store):
+    wire = Wire(reply(GOOD))
+
+    class Buggy(clf.GroqClassifier):
+        def classify(self, headline):
+            raise KeyError("a bug")
+
+    c = Buggy(clf.Secret(KEY), transport=wire.transport, limiter=OpenLimiter())
+    with pytest.raises(KeyError):
+        clf.label_item(store, c, item_of(store), now=lambda: T0)
