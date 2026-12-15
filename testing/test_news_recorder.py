@@ -354,11 +354,12 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("SEC_EMAIL", "test@example.com")
     monkeypatch.setenv("NAME", "Test Tester")
     monkeypatch.setenv("FINNHUB_API_KEY", "test-key-123")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_key_1234567890")
     monkeypatch.setenv("NEMO_DISCORD_OPS_WEBHOOK_URL", WEBHOOK)
     monkeypatch.setattr("tools.news_agregator.finnhub_utils._DOTENV_PATH", "/nonexistent/.env")
 
 
-@pytest.mark.parametrize("name", ["SEC_EMAIL", "FINNHUB_API_KEY",
+@pytest.mark.parametrize("name", ["SEC_EMAIL", "FINNHUB_API_KEY", "GROQ_API_KEY",
                                   "NEMO_DISCORD_OPS_WEBHOOK_URL"])
 def test_main_refuses_to_start_without_a_setting_and_names_it(env, monkeypatch, capsys, name):
     monkeypatch.delenv(name)
@@ -373,6 +374,7 @@ def test_main_creates_the_database_and_runs_every_source(env, monkeypatch, tmp_p
     def fake_run(store, sources, post, **kwargs):
         seen["names"] = [s.name for s in sources]
         seen["path"] = store.path
+        seen["classifier"] = kwargs["classifier"].name
         return 0
 
     monkeypatch.setattr(recorder, "run", fake_run)
@@ -380,4 +382,110 @@ def test_main_creates_the_database_and_runs_every_source(env, monkeypatch, tmp_p
     assert seen["names"] == ["finnhub_general", "rss:fed-press",
                              "rss:whitehouse-briefing", "edgar_8k", "gdelt"]
     assert seen["path"] == str(tmp_path / "news.db")
+    assert seen["classifier"].startswith("groq:")
     assert (tmp_path / "news.db").exists()
+
+
+# ------------------------------------------------------------------ classifier
+
+from news import classifier as clf  # noqa: E402
+
+
+class StubClassifier:
+    """What `label_item` needs from a classifier: a name, a version, `classify`."""
+
+    name, version = "groq:stub", "v-test"
+
+    def __init__(self, answer=None):
+        self.answer = answer or clf.Classification("high", ["MNQ"])
+        self.seen = []
+
+    def classify(self, headline):
+        self.seen.append(headline)
+        if isinstance(self.answer, BaseException):
+            raise self.answer
+        return self.answer
+
+
+def test_unlabelled_returns_items_with_no_label_newest_first(store):
+    store.record([item(n) for n in (1, 2, 3)], recorded_at=T0)
+    ids = [i["id"] for i in store.items(T0, T0, T0 + timedelta(hours=1), require={})]
+    store.label(ids[1], impact="low", markets=[], classifier="groq:m",
+                classifier_version="v", labelled_at=T0)
+    assert [i["headline"] for i in store.unlabelled(10)] == ["Headline 3", "Headline 1"]
+    assert [i["headline"] for i in store.unlabelled(1)] == ["Headline 3"]
+
+
+def test_an_item_labelled_unlabelled_is_not_picked_again(store):
+    store.record([item(1)], recorded_at=T0)
+    only = store.unlabelled(1)[0]
+    store.label(only["id"], impact="unlabelled", markets=[], classifier="groq:m",
+                classifier_version="v", error="HTTP 503", labelled_at=T0)
+    assert store.unlabelled(5) == []
+
+
+def test_the_classifier_loop_labels_the_newest_first_one_label_each(store):
+    store.record([item(n) for n in (1, 2, 3)], recorded_at=T0)
+    stub = StubClassifier()
+    stop = FakeStop(loops=1)
+    recorder.run_classifier(store, stub, stop, now=Clock(T0 + timedelta(seconds=30)),
+                            idle_s=5.0)
+    assert stub.seen == ["Headline 3", "Headline 2", "Headline 1"]
+    assert store.unlabelled(5) == []
+    assert stop.delays == [5.0], "it waits when nothing is left to label"
+
+
+def test_the_classifier_loop_survives_a_failing_classifier(store):
+    store.record([item(1), item(2)], recorded_at=T0)
+    stub = StubClassifier(clf.ClassifierError("Groq answered HTTP 503"))
+    recorder.run_classifier(store, stub, FakeStop(loops=1), now=Clock(T0), idle_s=1.0)
+    labels = [i["label"] for i in store.items(T0, T0, T0 + timedelta(hours=1),
+                                             require={})]
+    assert [lab["impact"] for lab in labels] == ["unlabelled", "unlabelled"]
+    assert len(stub.seen) == 4, "two attempts per item"
+
+
+def test_a_store_failure_in_the_classifier_loop_propagates(store):
+    store.record([item(1)], recorded_at=T0)
+
+    class Broken(NewsStore):
+        def label(self, *a, **k):
+            raise RuntimeError("disk full")
+
+    with pytest.raises(RuntimeError, match="disk full"):
+        recorder.run_classifier(Broken(store.path), StubClassifier(),
+                                FakeStop(loops=1), now=Clock(), idle_s=1.0)
+
+
+def test_the_classifier_loop_stops_when_told_to(store):
+    stop = FakeStop(loops=0)
+    stop.set()
+    stub = StubClassifier()
+    store.record([item(1)], recorded_at=T0)
+    recorder.run_classifier(store, stub, stop, now=Clock(), idle_s=1.0)
+    assert stub.seen == []
+
+
+def test_run_starts_the_classifier_beside_the_sources(store):
+    store.record([item(1)], recorded_at=T0)
+    stub = StubClassifier()
+    stop = FakeStop(loops=3)
+    code = recorder.run(store, [source_returning([], name="a")], Poster(),
+                        stop=stop, now=Clock(T0 + timedelta(seconds=30)),
+                        classifier=stub)
+    assert code == 0
+    assert stub.seen == ["Headline 1"]
+
+
+def test_a_dying_classifier_stops_the_process_with_a_failure(store, capsys):
+    store.record([item(1)], recorded_at=T0)
+
+    class Broken(NewsStore):
+        def label(self, *a, **k):
+            raise RuntimeError("database is locked")
+
+    code = recorder.run(Broken(store.path), [source_returning([], name="a")], Poster(),
+                        stop=FakeStop(loops=10 ** 6), now=Clock(),
+                        classifier=StubClassifier())
+    assert code == 1
+    assert "classifier worker died" in capsys.readouterr().err

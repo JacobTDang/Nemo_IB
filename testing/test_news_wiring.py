@@ -23,6 +23,11 @@ def test_the_base_stage_copies_news_and_the_runtime_stage_carries_it():
     assert re.search(r"^COPY --from=base /app/news /app/news$", DOCKERFILE, re.M)
 
 
+def test_the_build_imports_the_classifier():
+    block = DOCKERFILE.split("RUN python -c", 1)[1].split("\n\n", 1)[0]
+    assert "'news.classifier'" in block
+
+
 def test_the_build_imports_the_recorder_and_every_adapter():
     block = DOCKERFILE.split("RUN python -c", 1)[1].split("\n\n", 1)[0]
     for module in ("news.recorder", "news.sources.finnhub_general",
@@ -62,7 +67,7 @@ def test_the_recorder_runs_the_module_from_the_shared_image(recorder):
 def test_the_recorder_holds_only_the_keys_it_reads(recorder):
     assert set(recorder["environment"]) == {
         "TZ", "NEMO_NEWS_DB", "SEC_EMAIL", "NAME", "FINNHUB_API_KEY",
-        "NEMO_DISCORD_OPS_WEBHOOK_URL"}
+        "GROQ_API_KEY", "NEMO_DISCORD_OPS_WEBHOOK_URL"}
 
 
 def test_the_recorder_writes_news_db_to_the_volume_the_backup_reads(recorder):

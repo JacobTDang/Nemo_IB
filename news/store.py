@@ -460,6 +460,21 @@ class NewsStore:
                 count += 1
         return count
 
+    def unlabelled(self, limit: int = 1) -> List[Dict[str, Any]]:
+        """Items that have no label of any kind, newest first.
+
+        Newest first, so a burst of items (a GDELT poll can bring hundreds)
+        delays the classifier's older work and not the headline that just
+        arrived. An item labelled `unlabelled` has a label and is not returned:
+        the classifier tries twice and does not try again.
+        """
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT i.* FROM news_item i WHERE NOT EXISTS ("
+                "  SELECT 1 FROM news_label l WHERE l.item_id = i.id) "
+                "ORDER BY i.id DESC LIMIT ?", (limit,)).fetchall()
+        return [_item_dict(row) for row in rows]
+
     def labels_after(self, label_id: int, require: Mapping[str, float], *,
                      since: Moment, now: Optional[Moment] = None,
                      min_impact: Optional[str] = None,

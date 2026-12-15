@@ -964,9 +964,9 @@ services:
   #   docker compose --env-file ../.env up -d news-recorder
   #   docker compose --env-file ../.env logs --tail 50 news-recorder
   #
-  # The keys are the ones its sources read: SEC_EMAIL and NAME for EDGAR,
-  # FINNHUB_API_KEY for Finnhub, and the ops webhook for the cards. It refuses
-  # to start if any of the three is empty. `news.db` sits on research-data
+  # The keys are the ones it reads: SEC_EMAIL and NAME for EDGAR,
+  # FINNHUB_API_KEY for Finnhub, GROQ_API_KEY for the impact labels, and the
+  # ops webhook for the cards. It refuses to start if any of the four is empty. `news.db` sits on research-data
   # beside `pit.db`, and research-backup copies both.
   news-recorder:
     image: ${NEMO_IMAGE:-nemo-data:local}
@@ -983,6 +983,7 @@ services:
       SEC_EMAIL: ${SEC_EMAIL:-}
       NAME: ${NAME:-}
       FINNHUB_API_KEY: ${FINNHUB_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
       NEMO_DISCORD_OPS_WEBHOOK_URL: ${NEMO_DISCORD_OPS_WEBHOOK_URL:-}
     volumes:
       - research-data:/app/data

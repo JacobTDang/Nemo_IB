@@ -18,12 +18,14 @@ import traceback
 from datetime import datetime, timedelta
 from typing import Any, Callable, List, Optional, Sequence
 
+from news.classifier import GroqClassifier, label_item
 from news.sources import PartialFetch, Source, SourceError, all_sources
 from news.store import NewsStore, _as_datetime, utc_now
 from research import discord_post
 
 JOB = "news-recorder"
 DOWN_AFTER = 3
+CLASSIFIER_IDLE_S = 5.0
 
 
 def _warn(message: str) -> None:
@@ -121,20 +123,47 @@ def run_source(store: NewsStore, source: Source, post: Callable[[dict], None],
         stop.wait(max(0.0, source.interval_s - (monotonic() - began)))
 
 
+def run_classifier(store: NewsStore, classifier: Any, stop: Any, *,
+                   now: Callable[[], datetime] = utc_now,
+                   idle_s: float = CLASSIFIER_IDLE_S) -> None:
+    """Label every item that has no label, newest first, one label per transaction.
+
+    This thread is the only writer of `news_label`, which is what makes label ids
+    grow in commit order.
+    """
+    while not stop.is_set():
+        pending = store.unlabelled(1)
+        if not pending:
+            stop.wait(idle_s)
+            continue
+        label_item(store, classifier, pending[0], now=now)
+
+
 def run(store: NewsStore, sources: Sequence[Source], post: Callable[[dict], None], *,
-        stop: Any, now: Callable[[], datetime] = utc_now) -> int:
-    """Run every source in its own thread. Returns 0 after a stop, 1 if a worker died."""
+        stop: Any, now: Callable[[], datetime] = utc_now,
+        classifier: Optional[Any] = None) -> int:
+    """Run every source, and the classifier, each in its own thread.
+
+    Returns 0 after a stop, 1 if a worker died.
+    """
     deaths: List[tuple] = []
 
-    def work(source: Source) -> None:
-        try:
-            run_source(store, source, post, stop, now=now)
-        except BaseException as exc:
-            deaths.append((source.name, exc, traceback.format_exc()))
-            stop.set()
+    def guarded(name: str, target: Callable[[], None]) -> Callable[[], None]:
+        def work() -> None:
+            try:
+                target()
+            except BaseException as exc:
+                deaths.append((name, exc, traceback.format_exc()))
+                stop.set()
+        return work
 
-    threads = [threading.Thread(target=work, args=(s,), name=s.name, daemon=True)
-               for s in sources]
+    jobs = [(s.name, lambda s=s: run_source(store, s, post, stop, now=now))
+            for s in sources]
+    if classifier is not None:
+        jobs.append(("classifier",
+                     lambda: run_classifier(store, classifier, stop, now=now)))
+    threads = [threading.Thread(target=guarded(name, target), name=name, daemon=True)
+               for name, target in jobs]
     for thread in threads:
         thread.start()
     for thread in threads:
@@ -154,6 +183,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         discord_post.webhook_url("ops")
         for source in sources:
             source.check()
+        classifier = GroqClassifier.from_env()
     except (discord_post.DiscordError, RuntimeError, ValueError) as exc:
         _warn(f"cannot start: {exc}")
         return 2
@@ -163,8 +193,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for number in (signal.SIGTERM, signal.SIGINT):
         signal.signal(number, lambda *_: stop.set())
     names = ", ".join(s.name for s in sources)
-    print(f"{JOB}: recording {names} into {store.path}", flush=True)
-    return run(store, sources, _post_to_ops, stop=stop)
+    print(f"{JOB}: recording {names} into {store.path}, labelling with "
+          f"{classifier.name} ({classifier.version})", flush=True)
+    return run(store, sources, _post_to_ops, stop=stop, classifier=classifier)
 
 
 if __name__ == "__main__":
