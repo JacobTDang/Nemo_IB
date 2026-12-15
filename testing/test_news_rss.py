@@ -61,11 +61,6 @@ ATOM = b"""<?xml version="1.0" encoding="utf-8"?>
 </feed>"""
 
 
-@pytest.fixture(autouse=True)
-def identity(monkeypatch):
-    monkeypatch.setattr("news.sources.http.identity", lambda: "Test Tester test@example.com")
-
-
 def fetch(feed, body, calls=None):
     def get(url, **kwargs):
         if calls is not None:
@@ -171,12 +166,12 @@ def test_external_entities_are_not_resolved(tmp_path):
     assert all("TOP-SECRET-CONTENT" not in (i.headline + (i.body or "")) for i in items)
 
 
-def test_the_request_names_the_feed_and_carries_a_contact():
+def test_the_request_names_the_feed_and_the_tool_only():
     calls = []
     fetch(FED_FEED, FED, calls)
     url, kwargs = calls[0]
     assert url == FED_FEED.url
-    assert "test@example.com" in kwargs["headers"]["User-Agent"]
+    assert kwargs["headers"] == {"User-Agent": "Nemo news-recorder"}
 
 
 def test_a_failed_request_propagates():

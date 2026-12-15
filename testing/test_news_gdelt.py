@@ -12,12 +12,6 @@ NOW = datetime(2026, 12, 15, 14, 15, tzinfo=timezone.utc)
 SINCE = NOW - timedelta(minutes=15)
 
 
-@pytest.fixture(autouse=True)
-def identity(monkeypatch):
-    monkeypatch.setattr("news.sources.http.identity",
-                        lambda: "Test Tester test@example.com")
-
-
 def article(title, url, seen="20261215T140500Z"):
     return {"url": url, "url_mobile": "", "title": title, "seendate": seen,
             "socialimage": "", "domain": "example.com", "language": "English",
@@ -73,7 +67,7 @@ def test_each_query_is_asked_once_with_a_five_second_gap():
     _, params, headers = fake.calls[0]
     assert params["mode"] == "ArtList" and params["format"] == "json"
     assert params["sort"] == "DateDesc"
-    assert "test@example.com" in headers["User-Agent"]
+    assert headers == {"User-Agent": "Nemo news-recorder"}
 
 
 def test_articles_map_to_raw_items():

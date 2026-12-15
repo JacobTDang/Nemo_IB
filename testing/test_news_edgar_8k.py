@@ -70,6 +70,7 @@ def test_the_request_asks_for_8k_filings_and_carries_the_sec_identity():
     assert kwargs["params"]["output"] == "atom"
     assert kwargs["params"]["action"] == "getcurrent"
     assert "test@example.com" in kwargs["headers"]["User-Agent"]
+    assert kwargs["headers"]["User-Agent"].startswith("Nemo news-recorder (")
 
 
 def test_a_missing_sec_email_raises_naming_it(monkeypatch):

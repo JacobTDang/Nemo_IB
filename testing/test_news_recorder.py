@@ -68,6 +68,30 @@ def test_a_good_poll_records_the_items_and_logs_one_row(store):
     assert last["items"] == 2 and last["error"] is None
 
 
+def test_the_recorded_at_stamp_is_taken_once_the_write_lock_is_held(store):
+    """The clock is read three times in a poll. Only the stamp on the rows may
+    be read under the lock: a stamp read before it can be older than a row that
+    another source committed while this poll waited."""
+    import sqlite3
+
+    clock, held = Clock(), []
+
+    def now():
+        other = sqlite3.connect(store.path, timeout=0, isolation_level=None)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("ROLLBACK")
+            held.append(False)
+        except sqlite3.OperationalError:
+            held.append(True)
+        finally:
+            other.close()
+        return clock()
+
+    recorder.poll_once(store, source_returning([item(1)]), now=now)
+    assert held == [False, True, False], "started, the stamp on the rows, ended"
+
+
 def test_the_log_counts_new_rows_not_returned_rows(store):
     src = source_returning([item(1), item(2)])
     recorder.poll_once(store, src, now=Clock())

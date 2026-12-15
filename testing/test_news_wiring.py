@@ -133,3 +133,56 @@ def test_the_token_is_documented_for_the_operator():
     env_example = (REPO / ".env.example").read_text()
     assert re.search(r"^NEMO_NEWS_TOKEN=", env_example, re.M)
     assert "`NEMO_NEWS_TOKEN`" in (REPO / "deploy" / "README.md").read_text()
+
+
+def _comment_above(service: str) -> str:
+    """The comment lines that sit directly above `service:` in the compose file."""
+    lines = (REPO / "deploy" / "docker-compose.yml").read_text().splitlines()
+    start = lines.index(f"  {service}:")
+    block = []
+    for line in reversed(lines[:start]):
+        if not line.lstrip().startswith("#"):
+            break
+        block.append(line)
+    return "\n".join(reversed(block))
+
+
+def _comment_inside(service: str) -> str:
+    """The comment lines between `service:` and its `environment:` key."""
+    lines = (REPO / "deploy" / "docker-compose.yml").read_text().splitlines()
+    start = lines.index(f"  {service}:")
+    end = next(i for i in range(start, len(lines)) if lines[i] == "    environment:")
+    return "\n".join(line for line in lines[start:end] if line.lstrip().startswith("#"))
+
+
+def test_the_backup_comment_names_both_files_it_writes():
+    comment = _comment_inside("research-backup")
+    assert "pit-<date>.db" in comment and "news-<date>.db" in comment
+
+
+def test_the_backup_readme_names_both_files_in_the_clock_note():
+    text = (REPO / "deploy" / "README.md").read_text()
+    note = text[text.index("`research-backup` gets the pin"):][:400]
+    assert "pit-<date>.db" in note and "news-<date>.db" in note
+
+
+def test_no_comment_the_recorder_added_runs_past_the_wrap_column():
+    for service in ("news-recorder",):
+        for line in _comment_above(service).splitlines():
+            assert len(line) <= 80, f"rewrap: {line.strip()[:50]}..."
+
+
+def test_the_readme_says_that_only_the_sec_feed_sends_the_identity():
+    text = (REPO / "deploy" / "README.md").read_text()
+    section = text[text.index("### The news recorder"):]
+    assert "no other source sends" in section[:2500]
+
+
+def test_session_state_from_the_agent_tooling_is_ignored_and_not_tracked():
+    import subprocess
+
+    ignored = (REPO / ".gitignore").read_text().splitlines()
+    assert ".omc/" in ignored
+    tracked = subprocess.run(["git", "ls-files", ".omc"], cwd=REPO, check=True,
+                             capture_output=True, text=True).stdout
+    assert tracked == "", f"tracked session state: {tracked.splitlines()[:3]}"

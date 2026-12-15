@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import os
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 import requests
@@ -326,11 +326,18 @@ def test_the_fraction_of_a_window_past_the_horizon_is_reported_as_a_number():
     assert alt._window_lag_fraction("2025-08-25", "2026-08-25", "2026-12-31") == 0.0
 
 
+# The mocked horizon below is a fixed date, so the clock has to be fixed too:
+# the share of a window past a fixed horizon grows with every day the suite
+# runs, and from 2026-11-30 a 12-month window read as "mostly unpublished".
+# 2026-08-25 is the day the figures in these tests were measured.
+_TODAY = date(2026, 8, 25)
+
+
 def _mock_usaspending(monkeypatch, *, trailing, comparison, count=0,
                       horizon="2026-05-31", horizon_error=None):
-    """Patch the four USASpending queries and the freshness probe."""
+    """Pin the clock, patch the four USASpending queries and the freshness probe."""
     def obligations(company_name, start, end, award_types):
-        return trailing if end == datetime.now().strftime("%Y-%m-%d") else comparison
+        return trailing if end == _TODAY.isoformat() else comparison
 
     def horizon_probe(award_types):
         if horizon_error:
@@ -339,6 +346,7 @@ def _mock_usaspending(monkeypatch, *, trailing, comparison, count=0,
                 "baseline_usd": 59_145_000_000.0,
                 "measured_from": "spending_over_time (government-wide)"}
 
+    monkeypatch.setattr(alt, "_utc_today", lambda: _TODAY)
     monkeypatch.setattr(alt, "_usa_obligations_total", obligations)
     monkeypatch.setattr(alt, "_usa_top_agencies", lambda *a: [])
     monkeypatch.setattr(alt, "_usa_award_count", lambda *a: count)
@@ -347,6 +355,48 @@ def _mock_usaspending(monkeypatch, *, trailing, comparison, count=0,
 
 def _codes(result):
     return {w["code"] for w in result.get("warnings", [])}
+
+
+def test_the_windows_are_measured_back_from_the_pinned_day(monkeypatch):
+    _mock_usaspending(monkeypatch, trailing=45e9, comparison=50e9, count=1)
+
+    out = alt._fetch_government_contracts("LMT", "Lockheed Martin", 12, False)
+
+    assert out["trailing_window"] == {"start": "2025-08-25", "end": "2026-08-25"}
+    assert out["comparison_window"] == {"start": "2024-08-25", "end": "2025-08-24"}
+
+
+def test_the_clock_is_the_utc_day_not_the_local_one(monkeypatch):
+    """At 21:00 in New York on 2026-12-15 it is already 2026-12-16 in UTC. The
+    store stamps UTC, so a window anchored on the local day is a day behind it
+    every evening."""
+    class _NewYorkEvening(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            instant = datetime(2026, 12, 16, 2, 0, tzinfo=timezone.utc)
+            if tz is None:
+                return instant.astimezone(timezone(timedelta(hours=-5))).replace(tzinfo=None)
+            return instant.astimezone(tz)
+
+    monkeypatch.setattr(alt, "datetime", _NewYorkEvening)
+
+    assert alt._utc_today() == date(2026, 12, 16)
+
+
+def test_the_horizon_probe_looks_back_from_the_same_day(monkeypatch):
+    asked = {}
+
+    def month_series(company_name, start, end, award_types):
+        asked.update(company=company_name, start=start, end=end)
+        return _MEASURED_GOVERNMENT_WIDE
+
+    monkeypatch.setattr(alt, "_utc_today", lambda: _TODAY)
+    monkeypatch.setattr(alt, "_usa_horizon_cache", {})
+    monkeypatch.setattr(alt, "_usa_month_series", month_series)
+
+    alt._usa_data_horizon(["A", "B", "C", "D"])
+
+    assert asked == {"company": None, "start": "2025-02-25", "end": "2026-08-25"}
 
 
 def test_a_window_inside_the_lag_is_a_gap_and_not_a_bearish_signal(monkeypatch):

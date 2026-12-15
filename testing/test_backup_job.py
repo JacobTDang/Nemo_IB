@@ -171,7 +171,8 @@ def test_an_empty_file_does_not_replace_the_copy_of_the_same_day(stores):
     assert (backups / "news-2026-12-15.db").read_bytes() == good
 
 
-def test_a_failed_copy_leaves_no_partial_file_that_counts_in_the_window(stores, monkeypatch):
+def test_a_failed_copy_leaves_no_partial_file_that_counts_in_the_window(
+        stores, monkeypatch, capsys):
     _, _, backups = stores
 
     def broken(self, target, **kwargs):
@@ -183,9 +184,32 @@ def test_a_failed_copy_leaves_no_partial_file_that_counts_in_the_window(stores, 
     real = sqlite3.connect
     monkeypatch.setattr(backup_job.sqlite3, "connect",
                         lambda *a, **k: real(*a, factory=Conn, **k))
-    with pytest.raises(sqlite3.OperationalError, match="disk I/O"):
-        backup_job.main()
-    assert not any(p.name.endswith(".db") for p in backups.iterdir())
+    assert backup_job.main() == 1
+    assert not any(p.name.endswith((".db", ".partial")) for p in backups.iterdir())
+    err = capsys.readouterr().err
+    assert "pit" in err and "news" in err and "disk I/O error" in err
+
+
+@pytest.mark.parametrize("error", [OSError(28, "No space left on device"),
+                                   sqlite3.OperationalError("disk I/O error")],
+                         ids=["OSError", "OperationalError"])
+@pytest.mark.parametrize("failing, other", [("pit", "news"), ("news", "pit")])
+def test_one_store_failing_to_copy_does_not_skip_the_other(
+        stores, monkeypatch, posts, capsys, failing, other, error):
+    _, _, backups = stores
+    real = backup_job.backup_store
+
+    def flaky(prefix, source, today):
+        if prefix == failing:
+            raise error
+        return real(prefix, source, today)
+
+    monkeypatch.setattr(backup_job, "backup_store", flaky)
+    assert backup_job.main() == 1, "the job still ends non-zero"
+    assert names(backups) == [f"{other}-2026-12-15.db"], "the other store is copied"
+    err = capsys.readouterr().err
+    assert failing in err and type(error).__name__ in err and str(error) in err
+    assert posts and failing in posts[0], "the #ops card names the store that failed"
 
 
 def test_the_card_reports_both_files(stores, posts):

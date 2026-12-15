@@ -911,10 +911,11 @@ services:
     profiles: ["sync"]
     restart: "no"
     entrypoint: ["python", "-m", "research.backup_job"]
-    # The backup file is named `pit-<date>.db` off `datetime.date.today()`,
-    # which is local time. On a container an hour the other side of midnight
-    # that is a name for a day nobody backed up, and the fourteen-file window
-    # then keeps the wrong ones. TZ is pinned so today() is the UTC date.
+    # The backup files are named `pit-<date>.db` and `news-<date>.db`, from
+    # the date in UTC. A name from local time, on a container an hour the other
+    # side of midnight, is a name for a day nobody backed up, and the
+    # fourteen-file window of each store then keeps the wrong ones. TZ is
+    # pinned so the date is the UTC date.
     # The ops webhook is the only other key. The job posts one line after the
     # copy is on disk. A failed post does not delete the copy.
     environment:

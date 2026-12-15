@@ -4,6 +4,9 @@ All tests use fixtures + mocks. No live API calls."""
 import sys, os
 from unittest.mock import patch, MagicMock
 from datetime import datetime, timedelta
+
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from data.catalysts import upcoming_catalysts, summarize_for_analyst
@@ -13,6 +16,12 @@ from data.risk_factor_diff import (
 
 
 # ---- Catalyst calendar -----------------------------------------------------
+
+# Every call pins its clock. The windows are measured from "now", and the FOMC
+# table is a fixed list, so a test that reads the wall clock passes or fails
+# according to the day it runs on.
+_NOW = datetime(2026, 8, 1)
+
 
 def test_catalysts_includes_fomc_when_in_window():
   """A future FOMC date should appear if within the days_out window."""
@@ -27,12 +36,39 @@ def test_catalysts_includes_fomc_when_in_window():
        patch('data.catalysts._ex_dividend_yfinance', return_value=[]):
     mock_get.return_value.status_code = 200
     mock_get.return_value.json.return_value = fake_earnings
-    events = upcoming_catalysts('AAPL', days_out=120)
+    events = upcoming_catalysts('AAPL', days_out=120, now=_NOW)
 
   types = {e['type'] for e in events}
   assert 'fomc' in types, f"FOMC missing from events. Got types: {types}"
   fomc_dates = [e['date'] for e in events if e['type'] == 'fomc']
+  assert fomc_dates == ['2026-09-16', '2026-10-28']
   print(f"PASS: FOMC events surfaced ({len(fomc_dates)} in 120-day window)")
+
+
+def test_catalysts_fomc_calendar_reaches_into_2027():
+  """The table ran out on 2026-12-09, and every window opened after that day
+  came back with no FOMC event and no error. From 2026-12-15 the next 120 days
+  hold two meetings, both in 2027."""
+  with patch.dict(os.environ, {}, clear=False), \
+       patch('data.catalysts._ex_dividend_yfinance', return_value=[]):
+    os.environ.pop('FINNHUB_API_KEY', None)
+    events = upcoming_catalysts('AAPL', days_out=120, now=datetime(2026, 12, 15))
+  fomc_dates = [e['date'] for e in events if e['type'] == 'fomc']
+  assert fomc_dates == ['2027-01-27', '2027-03-17']
+
+
+def test_catalysts_refuses_a_window_that_runs_past_the_fomc_calendar():
+  """Past the last published meeting an empty FOMC list is not "no meetings",
+  it is "not known". The call says so instead of returning the gap."""
+  with patch.dict(os.environ, {}, clear=False), \
+       patch('data.catalysts._ex_dividend_yfinance', return_value=[]):
+    os.environ.pop('FINNHUB_API_KEY', None)
+    # 2027-11-01 + 60 days is 2027-12-31, the last day the table covers; the
+    # time of day does not push it over.
+    now = datetime(2027, 11, 1, 18, 30)
+    upcoming_catalysts('AAPL', days_out=60, now=now)
+    with pytest.raises(RuntimeError, match='FOMC calendar'):
+      upcoming_catalysts('AAPL', days_out=61, now=now)
 
 
 def test_catalysts_includes_earnings_when_available():
@@ -47,7 +83,7 @@ def test_catalysts_includes_earnings_when_available():
        patch('data.catalysts._ex_dividend_yfinance', return_value=[]):
     mock_get.return_value.status_code = 200
     mock_get.return_value.json.return_value = fake_earnings
-    events = upcoming_catalysts('AAPL', days_out=120)
+    events = upcoming_catalysts('AAPL', days_out=120, now=_NOW)
 
   earnings = [e for e in events if e['type'] == 'earnings']
   assert len(earnings) == 1
@@ -62,7 +98,7 @@ def test_catalysts_sorted_chronologically():
        patch('data.catalysts._ex_dividend_yfinance', return_value=[]):
     mock_get.return_value.status_code = 200
     mock_get.return_value.json.return_value = {'earningsCalendar': []}
-    events = upcoming_catalysts('AAPL', days_out=300)
+    events = upcoming_catalysts('AAPL', days_out=300, now=_NOW)
   dates = [e['date'] for e in events]
   assert dates == sorted(dates), "events not sorted chronologically"
   print(f"PASS: events sorted ({len(dates)} entries)")
@@ -73,7 +109,7 @@ def test_catalysts_no_api_key_still_returns_macro():
   with patch.dict(os.environ, {}, clear=False), \
        patch('data.catalysts._ex_dividend_yfinance', return_value=[]):
     os.environ.pop('FINNHUB_API_KEY', None)
-    events = upcoming_catalysts('AAPL', days_out=90)
+    events = upcoming_catalysts('AAPL', days_out=90, now=_NOW)
   # Should still have macro/FOMC entries
   assert len(events) > 0
   print(f"PASS: macro/FOMC events surface even without Finnhub key ({len(events)} events)")
@@ -83,7 +119,7 @@ def test_nfp_lands_on_first_friday():
   """NFP release is always the first Friday of the month, not day-of-month=5.
   Pre-fix the function emitted NFP on the 5th, which is a Friday only ~14% of
   the time."""
-  events = upcoming_catalysts('AAPL', days_out=180)
+  events = upcoming_catalysts('AAPL', days_out=180, now=_NOW)
   from datetime import datetime as _dt
   nfp_events = [e for e in events
                  if 'NFP' in (e.get('description') or '') and e.get('type') == 'macro_release']

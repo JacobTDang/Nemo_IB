@@ -98,4 +98,4 @@ def fetch(since: datetime, *, get: Callable[..., bytes] = http.get,
     return items
 
 
-SOURCES = (Source(NAME, INTERVAL_S, fetch, http.identity),)
+SOURCES = (Source(NAME, INTERVAL_S, fetch),)

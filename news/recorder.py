@@ -64,7 +64,7 @@ def poll_once(store: NewsStore, source: Source, *,
         # Not a failure the adapter named: a bug, so its stack is kept.
         error = f"{type(exc).__name__}: {exc}"
         _warn(f"{source.name}: the fetch raised\n{traceback.format_exc()}")
-    new = store.record(items, recorded_at=now()) if items else []
+    new = store.record(items, recorded_at=now) if items else []
     store.log_poll(source.name, started, now(), len(new), error)
     if error is not None:
         _warn(f"{source.name}: poll failed: {error}")

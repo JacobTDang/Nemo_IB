@@ -1468,6 +1468,15 @@ def _data_horizon_from_series(series: List[Dict[str, Any]],
     }
 
 
+def _utc_today() -> date:
+    """The UTC day. Every window on this server is measured back from it.
+
+    `date.today()` is the local day, which is already tomorrow's UTC date for
+    part of every evening west of Greenwich; the store stamps UTC.
+    """
+    return datetime.now(timezone.utc).date()
+
+
 def _usa_data_horizon(award_types: List[str]) -> Dict[str, Any]:
     """Measure how current USASpending's published data is, and cache it.
 
@@ -1486,7 +1495,7 @@ def _usa_data_horizon(award_types: List[str]) -> Dict[str, Any]:
     if cached and now - cached[0] < _USA_HORIZON_TTL_SECONDS:
         return cached[1]
 
-    today = date.today()
+    today = _utc_today()
     series = _usa_month_series(
         None, _shift_months(today, -_USA_HORIZON_LOOKBACK_MONTHS).strftime("%Y-%m-%d"),
         today.strftime("%Y-%m-%d"), award_types)
@@ -1550,7 +1559,7 @@ def _fetch_government_contracts(ticker: str, company_name: str,
             return _lookup_failed(exc, **base)
         base["company_name"] = company_name
 
-    trailing_start, end, prior_start, prior_end = _gov_windows(datetime.now(), months)
+    trailing_start, end, prior_start, prior_end = _gov_windows(_utc_today(), months)
 
     award_types = _CONTRACT_AWARD_TYPES + (_GRANT_AWARD_TYPES if include_grants else [])
 

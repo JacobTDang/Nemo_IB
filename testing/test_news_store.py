@@ -107,6 +107,42 @@ def test_a_second_edit_supersedes_the_latest_row(store):
     assert rows[third]["supersedes"] == second
 
 
+def test_a_revert_to_an_earlier_headline_is_a_new_row_that_supersedes_the_latest(store):
+    """A, then B, then A again. Skipping the last as "seen before" leaves the
+    store saying B after the source went back to A."""
+    first, = store.record([item("Fed holds rates")], recorded_at=at())
+    second, = store.record([item("Fed holds rates, signals cut")], recorded_at=at(1))
+    third, = store.record([item("Fed holds rates")], recorded_at=at(2))
+    assert len({first, second, third}) == 3
+    rows = {r["id"]: r for r in store.items(at(-1), at(5), at(5), require={})}
+    assert rows[third]["headline"] == "Fed holds rates"
+    assert rows[third]["supersedes"] == second
+    seen_at_one = store.items(at(-1), at(5), at(1.5), require={})
+    assert [r["id"] for r in seen_at_one] == [first, second], \
+        "a reader as of before the revert does not see it"
+
+
+def test_a_revert_of_the_url_is_a_new_row_too(store):
+    store.record([item(url="https://example.com/a")], recorded_at=at())
+    second, = store.record([item(url="https://example.com/b")], recorded_at=at(1))
+    third, = store.record([item(url="https://example.com/a")], recorded_at=at(2))
+    rows = {r["id"]: r for r in store.items(at(-1), at(5), at(5), require={})}
+    assert rows[third]["supersedes"] == second
+
+
+def test_a_repeat_of_the_latest_version_writes_nothing_after_a_revert(store):
+    store.record([item("A")], recorded_at=at())
+    store.record([item("B")], recorded_at=at(1))
+    store.record([item("A")], recorded_at=at(2))
+    assert store.record([item("A")], recorded_at=at(3)) == []
+    assert len(store.items(at(-1), at(5), at(5), require={})) == 3
+
+
+def test_a_revert_inside_one_batch_follows_the_batch_order(store):
+    ids = store.record([item("A"), item("B"), item("A")], recorded_at=at())
+    assert len(ids) == 3
+
+
 def test_an_item_without_an_id_is_keyed_on_its_url_and_headline(store):
     bare = RawItem(source="gdelt", headline="Tariffs rise",
                    url="https://example.com/t")
@@ -600,3 +636,75 @@ def test_poll_health_ignores_polls_that_ended_after_now(store):
     polls(store, "finnhub_general", [10])
     got = store.poll_health({"finnhub_general": 60.0}, at(5))
     assert got["finnhub_general"]["last_success"] is None
+
+
+# ------------------------------------------- the stamp is taken under the lock
+
+@pytest.fixture
+def lock_probe(store, monkeypatch):
+    """Records, at each call of `utc_now`, whether the write lock is held.
+
+    A stamp taken before the lock can be older than a row another writer
+    committed while this one waited, and then a reader as of that older moment
+    would see a row appear that it had already read past.
+    """
+    held = []
+    real = datetime.now
+
+    def probe():
+        other = sqlite3.connect(store.path, timeout=0, isolation_level=None)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("ROLLBACK")
+            held.append(False)
+        except sqlite3.OperationalError as exc:
+            assert "locked" in str(exc)
+            held.append(True)
+        finally:
+            other.close()
+        return real(timezone.utc)
+
+    monkeypatch.setattr("news.store.utc_now", probe)
+    return held
+
+
+def test_record_takes_its_timestamp_inside_the_write_transaction(store, lock_probe):
+    store.record([item(), item("Oil jumps", source_id="101")])
+    assert lock_probe == [True], "one stamp for the batch, taken under the lock"
+
+
+def test_label_takes_its_timestamp_inside_the_write_transaction(store, lock_probe):
+    store.record([item()], recorded_at=at())
+    lock_probe.clear()
+    item_id = store.items(at(-1), at(1), at(1), require={})[0]["id"]
+    store.label(item_id, impact="low", markets=[], classifier="groq:m",
+                classifier_version="v1")
+    assert lock_probe == [True]
+
+
+def test_a_clock_the_caller_gives_is_called_under_the_lock(store):
+    held = []
+
+    def clock():
+        other = sqlite3.connect(store.path, timeout=0, isolation_level=None)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("ROLLBACK")
+            held.append(False)
+        except sqlite3.OperationalError:
+            held.append(True)
+        finally:
+            other.close()
+        return at(3)
+
+    store.record([item()], recorded_at=clock)
+    assert held == [True]
+    row, = store.items(at(0), at(10), at(10), require={})
+    assert row["recorded_at"] == iso_utc(at(3))
+
+
+def test_a_stamp_the_caller_gives_is_kept_as_given(store, lock_probe):
+    store.record([item()], recorded_at=at(7))
+    assert lock_probe == []
+    row, = store.items(at(0), at(10), at(10), require={})
+    assert row["recorded_at"] == iso_utc(at(7))

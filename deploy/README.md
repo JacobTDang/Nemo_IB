@@ -1018,9 +1018,9 @@ refuses a session that has not happened yet rather than filing it as a holiday,
 so this fails loudly now; pinning both clocks is what stops it arising.
 
 `research-backup` gets the pin for a smaller reason of the same shape: it names
-its file `pit-<date>.db` from `date.today()`, which is local, so a container an
+its files `pit-<date>.db` and `news-<date>.db` from the date, so a container an
 hour the wrong side of midnight writes a name for a day nobody backed up and
-the fourteen-file window then keeps the wrong ones.
+the fourteen-file window of each store then keeps the wrong ones.
 
 ### Why the scan is chained to the recorder rather than timed after it
 
@@ -1099,10 +1099,11 @@ docker compose --env-file ../.env logs --tail 50 news-recorder
 ```
 
 It holds five settings and no more: `SEC_EMAIL` and `NAME` (the EDGAR
-User-Agent), `FINNHUB_API_KEY`, `GROQ_API_KEY` for the impact labels, and
-`NEMO_DISCORD_OPS_WEBHOOK_URL` for its cards. It refuses to start when
-`SEC_EMAIL`, `FINNHUB_API_KEY`, `GROQ_API_KEY` or the webhook is empty, and the
-log names the setting. `NEMO_NEWS_DB` is fixed in the compose
+User-Agent; no other source sends them, and every other host gets only the
+User-Agent `Nemo news-recorder`), `FINNHUB_API_KEY`, `GROQ_API_KEY` for the
+impact labels, and `NEMO_DISCORD_OPS_WEBHOOK_URL` for its cards. It refuses to
+start when `SEC_EMAIL`, `FINNHUB_API_KEY`, `GROQ_API_KEY` or the webhook is
+empty, and the log names the setting. `NEMO_NEWS_DB` is fixed in the compose
 file at `/app/data/news.db`, on the `research-data` volume.
 
 **What it records.** Five sources, each polled on its own thread:
