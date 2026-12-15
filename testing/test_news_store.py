@@ -376,3 +376,188 @@ def test_the_unlabelled_error_is_kept(labelled):
 def test_an_unknown_min_impact_is_refused(store):
     with pytest.raises(ValueError, match="min_impact"):
         store.items(at(), at(1), at(1), require={}, min_impact="urgent")
+
+
+# ----------------------------------------------------------------- coverage
+
+INTERVAL = 60.0   # seconds; a gap over 2 x this is a gap in the record
+
+
+def polls(store, source, minutes, *, error=None):
+    for m in minutes:
+        store.log_poll(source, at(m - 0.01), at(m), 1, error=error)
+
+
+def cover(store, start, end, *, source="finnhub_general", known=None):
+    return store.coverage(source, at(start), at(end), interval_s=INTERVAL,
+                          known_at=at(known if known is not None else end))
+
+
+def test_a_span_with_a_poll_every_interval_is_covered(store):
+    polls(store, "finnhub_general", range(0, 31))
+    got = cover(store, 5, 25)
+    assert got.covered and got.gaps == ()
+    assert got.polls == 20
+
+
+def test_a_gap_longer_than_two_intervals_is_a_gap_with_its_bounds(store):
+    polls(store, "finnhub_general", [0, 1, 2, 3, 10, 11, 12])
+    got = cover(store, 0, 12)
+    assert not got.covered
+    assert got.gaps == (("2026-12-15T14:03:00.000000Z", "2026-12-15T14:10:00.000000Z"),)
+
+
+def test_a_gap_of_exactly_two_intervals_is_not_a_gap(store):
+    polls(store, "finnhub_general", [0, 2, 4])
+    assert cover(store, 0, 4).covered
+
+
+def test_a_gap_just_over_two_intervals_is_a_gap(store):
+    polls(store, "finnhub_general", [0, 2.01, 4])
+    assert not cover(store, 0, 4).covered
+
+
+def test_a_failed_poll_does_not_count(store):
+    polls(store, "finnhub_general", [0, 1, 4, 5])
+    polls(store, "finnhub_general", [2, 3], error="HTTP 500")
+    assert not cover(store, 0, 5).covered
+
+
+def test_a_poll_that_ended_after_known_at_does_not_count(store):
+    polls(store, "finnhub_general", [0, 1, 2, 3, 4, 5])
+    got = cover(store, 0, 5, known=2)
+    assert got.polls == 2
+    assert got.covered, "the span is clamped to what was known"
+
+
+def test_the_last_success_before_the_span_counts(store):
+    polls(store, "finnhub_general", [0, 4])
+    got = cover(store, 3, 4)
+    assert got.covered is False, "0 to 4 is a gap of four intervals"
+    polls(store, "finnhub_general", [10])
+    assert cover(store, 10, 10.5).covered
+
+
+def test_a_span_starting_between_two_close_polls_is_covered(store):
+    polls(store, "finnhub_general", [0, 1, 2])
+    assert cover(store, 1.5, 2).covered
+
+
+def test_no_poll_before_the_span_and_a_late_first_poll_is_a_leading_gap(store):
+    polls(store, "finnhub_general", [10, 11])
+    got = cover(store, 5, 11)
+    assert not got.covered
+    assert got.gaps[0][0] == "2026-12-15T14:05:00.000000Z"
+    assert got.gaps[0][1] == "2026-12-15T14:10:00.000000Z"
+
+
+def test_no_success_at_all_is_one_gap_for_the_whole_span(store):
+    got = cover(store, 0, 5)
+    assert not got.covered
+    assert got.gaps == (("2026-12-15T14:00:00.000000Z", "2026-12-15T14:05:00.000000Z"),)
+    assert got.last_success is None
+
+
+def test_a_poll_after_the_span_closes_it_and_can_show_a_gap_inside_it(store):
+    """The first success at or after `to` is the other end of the last gap."""
+    polls(store, "finnhub_general", [0, 3])
+    got = store.coverage("finnhub_general", at(0), at(2), interval_s=INTERVAL,
+                         known_at=at(10))
+    assert not got.covered
+    assert got.gaps == (("2026-12-15T14:00:00.000000Z", "2026-12-15T14:02:00.000000Z"),)
+    again = store.coverage("finnhub_general", at(0), at(2), interval_s=INTERVAL,
+                           known_at=at(2.5))
+    assert again.covered, "at 14:02:30 the 14:03 poll had not happened"
+
+
+def test_the_trailing_gap_runs_to_the_end_of_the_span(store):
+    polls(store, "finnhub_general", [0, 1, 2])
+    got = cover(store, 0, 9)
+    assert not got.covered
+    assert got.gaps[-1] == ("2026-12-15T14:02:00.000000Z", "2026-12-15T14:09:00.000000Z")
+
+
+def test_a_zero_length_span_is_covered_by_a_recent_poll(store):
+    """The live check: is this source being watched right now?"""
+    polls(store, "finnhub_general", [0])
+    assert cover(store, 1.5, 1.5).covered
+    assert not cover(store, 3, 3).covered
+
+
+def test_coverage_is_per_source(store):
+    polls(store, "finnhub_general", range(0, 10))
+    assert not cover(store, 0, 9, source="gdelt").covered
+
+
+def test_a_source_has_its_own_interval(store):
+    polls(store, "gdelt", [0, 10, 20])
+    got = store.coverage("gdelt", at(0), at(20), interval_s=900, known_at=at(20))
+    assert got.covered
+
+
+def test_coverage_names_the_source_and_last_success(store):
+    polls(store, "finnhub_general", [0, 1])
+    got = cover(store, 0, 1)
+    assert got.source == "finnhub_general"
+    assert got.last_success == "2026-12-15T14:01:00.000000Z"
+    assert got.as_dict()["gaps"] == []
+
+
+# --------------------------------------------------------- NoRecord on reads
+
+def test_a_required_source_with_a_gap_raises_norecord(store):
+    polls(store, "finnhub_general", [0, 1, 8, 9])
+    store.record([item()], recorded_at=at(1))
+    with pytest.raises(NoRecord) as raised:
+        store.items(at(0), at(9), at(9), require={"finnhub_general": INTERVAL})
+    assert raised.value.source == "finnhub_general"
+    assert "finnhub_general" in str(raised.value)
+    assert "2026-12-15T14:01:00.000000Z" in str(raised.value)
+
+
+def test_a_source_that_was_never_polled_raises_not_an_empty_list(store):
+    """The failure this exists for: 'no news' that means 'nobody looked'."""
+    with pytest.raises(NoRecord):
+        store.items(at(0), at(9), at(9), require={"rss:federal_reserve": INTERVAL})
+
+
+def test_an_unrequired_source_with_a_gap_does_not_block_a_read(store):
+    polls(store, "finnhub_general", range(0, 10))
+    store.record([item()], recorded_at=at(1))
+    got = store.items(at(0), at(9), at(9), require={"finnhub_general": INTERVAL})
+    assert len(got) == 1
+
+
+def test_norecord_lists_every_uncovered_source(store):
+    with pytest.raises(NoRecord) as raised:
+        store.items(at(0), at(9), at(9),
+                    require={"gdelt": 900.0, "finnhub_general": INTERVAL})
+    assert {c.source for c in raised.value.uncovered} == {"gdelt", "finnhub_general"}
+
+
+def test_a_read_at_an_earlier_known_at_cannot_use_a_later_poll(store):
+    polls(store, "finnhub_general", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+    with pytest.raises(NoRecord):
+        store.items(at(0), at(9), at(-1), require={"finnhub_general": INTERVAL})
+
+
+# ------------------------------------------------------------ run log reads
+
+def test_last_success_and_trailing_failures(store):
+    polls(store, "gdelt", [0, 1])
+    polls(store, "gdelt", [2, 3, 4], error="boom")
+    assert store.trailing_failures("gdelt") == 3
+    assert store.last_success("gdelt")["ended_at"] == "2026-12-15T14:01:00.000000Z"
+    polls(store, "gdelt", [5])
+    assert store.trailing_failures("gdelt") == 0
+
+
+def test_a_source_never_polled_has_no_success_and_no_failures(store):
+    assert store.last_success("gdelt") is None
+    assert store.trailing_failures("gdelt") == 0
+
+
+def test_last_success_respects_known_at(store):
+    polls(store, "gdelt", [0, 5])
+    assert store.last_success("gdelt", known_at=at(3))["ended_at"] == \
+        "2026-12-15T14:00:00.000000Z"

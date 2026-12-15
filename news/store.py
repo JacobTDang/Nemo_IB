@@ -375,10 +375,90 @@ class NewsStore:
                 f"min_impact must be one of {sorted(_RANK)}, not {min_impact!r}")
         start_s, end_s, known_s = iso_utc(start), iso_utc(end), iso_utc(known_at)
         stop = min(end_s, known_s)
+        uncovered = [
+            cover for cover in (
+                self.coverage(source, start_s, end_s, interval_s=interval,
+                              known_at=known_s)
+                for source, interval in require.items())
+            if not cover.covered]
+        if uncovered:
+            raise NoRecord(uncovered)
         wanted = {m.upper() for m in markets} if markets else set()
         rows = self._items_with_labels(start_s, stop, known_s, classifier_version,
                                        live_only)
         return [row for row in rows if _passes(row["label"], min_impact, wanted)]
+
+    def coverage(self, source: str, start: Moment, end: Moment, *,
+                 interval_s: float,
+                 known_at: Optional[Moment] = None) -> Coverage:
+        """Whether `source` was being polled across `[start, end]`.
+
+        A gap is two successful polls more than twice `interval_s` apart. The
+        polls considered run from the last success at or before `start`, through
+        every success inside the span, to the first success after `end`, all
+        only as far as `known_at` (a poll that ended later was not known). With
+        no success after `end` yet, the gap from the last one runs to `end`.
+        The span is clamped to `known_at`. With no poll before `start`, the
+        leading gap runs from `start` to the first success. With no success at
+        all, the whole span is one gap.
+        """
+        start_s, end_s = iso_utc(start), iso_utc(end)
+        if end_s < start_s:
+            raise ValueError(f"the span ends ({end_s}) before it starts ({start_s})")
+        known_s = iso_utc(known_at) if known_at is not None else None
+        if known_s is not None and end_s > known_s:
+            end_s = max(known_s, start_s)
+        with self._read() as conn:
+            ended = [row["ended_at"] for row in conn.execute(
+                "SELECT ended_at FROM run_log WHERE source = ? AND error IS NULL "
+                "AND (? IS NULL OR ended_at <= ?) ORDER BY ended_at",
+                (source, known_s, known_s))]
+        before = [t for t in ended if t <= start_s]
+        inside = [t for t in ended if start_s < t <= end_s]
+        closing = [t for t in ended if t > end_s][:1]
+        points = before[-1:] + inside + closing
+        limit = 2 * interval_s
+        gaps: List[Tuple[str, str]] = []
+        if not points:
+            gaps.append((start_s, end_s))
+        else:
+            if not before and _seconds(points[0], start_s) > limit:
+                gaps.append((start_s, min(points[0], end_s)))
+            for earlier, later in zip(points, points[1:]):
+                if _seconds(later, earlier) > limit:
+                    gaps.append((max(earlier, start_s), min(later, end_s)))
+            if not closing and _seconds(end_s, points[-1]) > limit:
+                gaps.append((max(points[-1], start_s), end_s))
+        seen = before[-1:] + inside
+        return Coverage(source=source, start=start_s, end=end_s,
+                        covered=not gaps, gaps=tuple(gaps),
+                        last_success=seen[-1] if seen else None,
+                        polls=len(inside))
+
+    def last_success(self, source: str, known_at: Optional[Moment] = None
+                     ) -> Optional[Dict[str, Any]]:
+        """The newest poll of `source` with no error, or None."""
+        known_s = iso_utc(known_at) if known_at is not None else None
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT * FROM run_log WHERE source = ? AND error IS NULL "
+                "AND (? IS NULL OR ended_at <= ?) "
+                "ORDER BY ended_at DESC, id DESC LIMIT 1",
+                (source, known_s, known_s)).fetchone()
+        return dict(row) if row else None
+
+    def trailing_failures(self, source: str) -> int:
+        """How many polls of `source`, newest first, failed before a success."""
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT error FROM run_log WHERE source = ? "
+                "ORDER BY ended_at DESC, id DESC", (source,))
+            count = 0
+            for row in rows:
+                if row["error"] is None:
+                    break
+                count += 1
+        return count
 
     def _items_with_labels(self, start_s: str, stop: str, known_s: str,
                            classifier_version: Optional[str],
@@ -430,6 +510,10 @@ def _passes(label: Optional[Dict[str, Any]], min_impact: Optional[str],
     if wanted and not wanted & {m.upper() for m in label["markets"]}:
         return False
     return True
+
+
+def _seconds(later: str, earlier: str) -> float:
+    return (_as_datetime(later) - _as_datetime(earlier)).total_seconds()
 
 
 def _item_dict(row: sqlite3.Row) -> Dict[str, Any]:
