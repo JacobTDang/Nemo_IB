@@ -708,3 +708,68 @@ def test_a_stamp_the_caller_gives_is_kept_as_given(store, lock_probe):
     assert lock_probe == []
     row, = store.items(at(0), at(10), at(10), require={})
     assert row["recorded_at"] == iso_utc(at(7))
+
+
+# ----------------------------------------------------- two writers at the same time
+
+def _race(store, batches):
+    """Each batch is recorded by its own thread, released together."""
+    import threading
+
+    gate = threading.Barrier(len(batches))
+    results, errors = [None] * len(batches), []
+
+    def work(n, batch):
+        try:
+            gate.wait(timeout=10)
+            results[n] = store.record(batch)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work, args=(n, b)) for n, b in enumerate(batches)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert not errors, errors
+    return results
+
+
+def _rows(store):
+    conn = sqlite3.connect(store.path)
+    try:
+        return conn.execute("SELECT id, source_id, headline, supersedes FROM news_item "
+                            "ORDER BY id").fetchall()
+    finally:
+        conn.close()
+
+
+def test_two_threads_recording_the_same_items_write_each_once(store):
+    """Dedup reads the latest row and then writes. With no UNIQUE constraint to
+    catch a second writer, only the write lock keeps this to one row each."""
+    for round_ in range(15):
+        batch = [item(f"Round {round_} headline {n}", source_id=f"{round_}-{n}",
+                      url=f"https://e.com/{round_}/{n}") for n in range(20)]
+        first, second = _race(store, [list(batch), list(batch)])
+        assert len(first) + len(second) == 20, "each item went to exactly one writer"
+        assert not set(first) & set(second)
+    rows = _rows(store)
+    assert len(rows) == 15 * 20
+    assert len({(r[1], r[2]) for r in rows}) == len(rows), "no duplicate"
+    assert all(r[3] is None for r in rows), "and no item superseded itself"
+
+
+def test_two_threads_recording_two_versions_of_one_item_leave_one_chain(store):
+    for n in range(15):
+        a, b = _race(store, [[item("Version A", source_id=str(n))],
+                             [item("Version B", source_id=str(n))]])
+        assert len(a) == len(b) == 1
+    rows = _rows(store)
+    by_id = {}
+    for row_id, source_id, _headline, supersedes in rows:
+        by_id.setdefault(source_id, []).append((row_id, supersedes))
+    for source_id, chain in by_id.items():
+        assert len(chain) == 2, source_id
+        (first_id, first_sup), (second_id, second_sup) = chain
+        assert first_sup is None and second_sup == first_id, \
+            f"{source_id}: the later row supersedes the earlier one, with no fork"

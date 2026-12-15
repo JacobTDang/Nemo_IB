@@ -88,6 +88,22 @@ class Coverage:
 
 
 @dataclass(frozen=True)
+class LabelPage:
+    """One page of the live feed.
+
+    `next_after` is the highest label id the read went through, whether the
+    label matched the filters or not. A caller that sends it as `after` on its
+    next call moves forward even when a filter matched nothing. It is the
+    caller's `after` when nothing new was scanned. `more` says another matching
+    label is waiting past this page.
+    """
+
+    labels: List[Dict[str, Any]]
+    next_after: int
+    more: bool
+
+
+@dataclass(frozen=True)
 class RawItem:
     """What a source adapter hands the store. `source_id` is the source's own id."""
 
@@ -488,6 +504,117 @@ class NewsStore:
                     break
                 count += 1
         return count
+
+    UNLABELLED_SQL = (
+        "SELECT i.* FROM news_item i WHERE i.id > ? AND NOT EXISTS ("
+        "  SELECT 1 FROM news_label l WHERE l.item_id = i.id) "
+        "ORDER BY i.id LIMIT ?")
+
+    def unlabelled(self, limit: int = 1, *, after_id: int = 0) -> List[Dict[str, Any]]:
+        """Items past `after_id` that have no label of any kind, oldest first.
+
+        Oldest first, by id. `LabelQueue` calls this with the highest id it has
+        already loaded as `after_id`, so a call looks only at what is new. The
+        walk is a range search on the primary key and each item is one probe of
+        the label index. It does not read the whole table on each call.
+
+        An item labelled `unlabelled` has a label and is not returned: that
+        label was written after two replies that did not parse.
+        """
+        with self._read() as conn:
+            rows = conn.execute(self.UNLABELLED_SQL, (after_id, limit)).fetchall()
+        return [_item_dict(row) for row in rows]
+
+    def labels_after(self, label_id: int, require: Mapping[str, float], *,
+                     since: Moment, now: Optional[Moment] = None,
+                     min_impact: Optional[str] = None,
+                     markets: Optional[Sequence[str]] = None,
+                     classifier_version: Optional[str] = None,
+                     live_only: bool = True,
+                     limit: Optional[int] = None) -> LabelPage:
+        """Labels with `id > label_id`, in id order, each with its item.
+
+        This is the live feed. A reader keeps the last id it stored and asks for
+        what came after. That is safe because the classifier is the only writer
+        of `news_label` and writes one label per transaction: SQLite runs one
+        writer at a time, so ids grow in commit order, and a label that commits
+        later never has a lower id than one already returned. Only committed
+        rows are visible to this read.
+
+        Labels are returned up to the first one with `labelled_at > now`, which
+        is not yet knowable at `now`. Stopping there, instead of skipping it,
+        keeps the reader's cursor from jumping over a label it has not seen.
+
+        Coverage of the sources in `require` is checked from `since` (the
+        caller's previous `known_at`) to `now`. A gap raises `NoRecord`, so an
+        empty answer is never a quiet reading of a dead source.
+
+        `min_impact`, `markets`, `classifier_version` and `live_only` filter as
+        in `items`. `limit` caps how many are returned.
+
+        The page carries `next_after`: the highest label id the read went
+        through, a dropped label included. A poller that filters sends it as
+        its next `after`, so a filter that matches nothing does not hold the
+        cursor in place. It stops before a label that is not yet knowable, and
+        it is `label_id` itself when nothing new was scanned. `more` is true
+        when `limit` cut the page and a further matching label is waiting.
+        """
+        if min_impact is not None and min_impact not in _RANK:
+            raise ValueError(
+                f"min_impact must be one of {sorted(_RANK)}, not {min_impact!r}")
+        since_s = iso_utc(since)
+        now_s = iso_utc(now if now is not None else utc_now())
+        if since_s > now_s:
+            raise ValueError(f"since ({since_s}) is after now ({now_s})")
+        uncovered = [
+            cover for cover in (
+                self.coverage(source, since_s, now_s, interval_s=interval,
+                              known_at=now_s)
+                for source, interval in require.items())
+            if not cover.covered]
+        if uncovered:
+            raise NoRecord(uncovered)
+        wanted = {m.upper() for m in markets} if markets else set()
+        found: List[Dict[str, Any]] = []
+        next_after, more = label_id, False
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT i.*, l.id AS l_id, l.impact AS l_impact, "
+                "l.markets AS l_markets, l.classifier AS l_classifier, "
+                "l.classifier_version AS l_version, "
+                "l.labelled_at AS l_labelled_at, l.live AS l_live, "
+                "l.error AS l_error "
+                "FROM news_label l JOIN news_item i ON i.id = l.item_id "
+                "WHERE l.id > ? ORDER BY l.id", (label_id,))
+            for row in rows:
+                if row["l_labelled_at"] > now_s:
+                    break
+                label = _label_dict(row)
+                if (not (live_only and not row["l_live"])
+                        and not (classifier_version
+                                 and row["l_version"] != classifier_version)
+                        and _passes(label, min_impact, wanted)):
+                    if limit is not None and len(found) >= limit:
+                        more = True
+                        break
+                    found.append({"label_id": row["l_id"],
+                                  "item": _item_dict(row), "label": label})
+                next_after = row["l_id"]
+        return LabelPage(found, next_after, more)
+
+    def liveness(self, known_at: Optional[Moment] = None) -> Dict[str, Optional[str]]:
+        """The newest `recorded_at` over every item and the newest `labelled_at`
+        over every label, as of `known_at`. No filter applies: a reader uses the
+        two to see that items keep arriving and that the classifier keeps up."""
+        known_s = iso_utc(known_at if known_at is not None else utc_now())
+        with self._read() as conn:
+            item = conn.execute(
+                "SELECT MAX(recorded_at) FROM news_item WHERE recorded_at <= ?",
+                (known_s,)).fetchone()[0]
+            label = conn.execute(
+                "SELECT MAX(labelled_at) FROM news_label WHERE labelled_at <= ?",
+                (known_s,)).fetchone()[0]
+        return {"last_item_recorded_at": item, "last_labelled_at": label}
 
     def _items_with_labels(self, start_s: str, stop: str, known_s: str,
                            classifier_version: Optional[str],

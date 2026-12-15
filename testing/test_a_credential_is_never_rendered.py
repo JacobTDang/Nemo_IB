@@ -224,7 +224,7 @@ def test_the_check_above_can_actually_fail():
 # valuable half: it is what stops the next one appearing unnoticed.
 
 _SWEEP_ROOTS = ("agent", "tools", "research", "daemons", "data", "state",
-                "common")
+                "common", "news")
 
 # Reading a credential to decide whether it is present, without binding it, is
 # not the hazard this rule is about. Nothing is exempt today; the list exists

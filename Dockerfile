@@ -92,8 +92,9 @@ import importlib;\
 mods=['tools.mcp_http','tools.news_agregator.fred_server','tools.news_agregator.finnhub_server',\
 'tools.web_search_server.web_search','tools.financial_modeling_engine.analysis_tools',\
 'tools.altdata_server.server','tools.response_meta','tools.manifest',\
-'tools.filing_cache','tools.ticker','news.recorder','news.sources.finnhub_general',\
-'news.sources.rss','news.sources.edgar_8k','news.sources.gdelt'];\
+'tools.filing_cache','tools.ticker','news.recorder','news.classifier',\
+'news.sources.finnhub_general','news.sources.rss','news.sources.edgar_8k',\
+'news.sources.gdelt'];\
 [importlib.import_module(m) for m in mods];\
 print('all 5 data-source servers, the HTTP transport and the news recorder import')"
 

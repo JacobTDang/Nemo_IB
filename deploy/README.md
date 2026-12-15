@@ -1098,17 +1098,59 @@ docker compose --env-file ../.env up -d news-recorder
 docker compose --env-file ../.env logs --tail 50 news-recorder
 ```
 
-It holds four settings and no more: `SEC_EMAIL` and `NAME` (the EDGAR
+It holds five settings and no more: `SEC_EMAIL` and `NAME` (the EDGAR
 User-Agent; no other source sends them, and every other host gets only the
-User-Agent `Nemo news-recorder`), `FINNHUB_API_KEY`, and
-`NEMO_DISCORD_OPS_WEBHOOK_URL` for its cards. It refuses to start when `SEC_EMAIL`, `FINNHUB_API_KEY` or the webhook
-is empty, and the log names the setting. `NEMO_NEWS_DB` is fixed in the compose
+User-Agent `Nemo news-recorder`), `FINNHUB_API_KEY`, `GROQ_API_KEY` for the
+impact labels, and `NEMO_DISCORD_OPS_WEBHOOK_URL` for its cards. It refuses to
+start when `SEC_EMAIL`, `FINNHUB_API_KEY`, `GROQ_API_KEY` or the webhook is
+empty, and the log names the setting. `NEMO_NEWS_DB` is fixed in the compose
 file at `/app/data/news.db`, on the `research-data` volume.
 
 **What it records.** Five sources, each polled on its own thread:
 `finnhub_general`, `rss:fed-press`, `rss:whitehouse-briefing` and `edgar_8k`
 every minute, and `gdelt` every fifteen minutes. Each poll writes one row to
 `run_log`, whether it worked or not. A failed poll prints its error to the log.
+
+**Labels.** One more thread in the same process labels every item that has no
+label, from its headline alone, through Groq (`llama-3.1-8b-instant`, at most
+25 requests a minute). A label holds an impact (`high`, `medium` or `low`), the
+markets it can move (`MNQ`, `MGC` and the tickers the headline names), the model,
+and a `classifier_version`: a hash of the prompt and the model. A new prompt is a
+new version and the old labels stay.
+
+Two kinds of failure, and they are not the same:
+
+- **A reply that does not match the schema, or a request Groq rejects** (400,
+  413, 422: Groq can answer 400 `json_validate_failed` for one headline alone)
+  is about one item. It is tried once more. After the second failure the item
+  gets the impact `unlabelled` and the error text. It is never `low`, so a
+  reader that filters on impact cannot mistake a failure for quiet news.
+- **A refusal from Groq** is about the service: a bad key (401, 403), a spent
+  quota (429), an outage (5xx), a timeout or a network error. No label is
+  written, and the item stays queued. The thread waits 5 seconds, then 10, 20
+  and so on up to 5 minutes, and tries again. The third refusal in a row posts
+  one card to #ops. The first label written after that posts one more. One or
+  two refusals post nothing. A green card follows only a red one that went out.
+  If this wrote `unlabelled` for each item, one wrong key would fill the table
+  with rows that nothing labels again.
+
+**The order.** A label made more than ten minutes after its item was recorded has
+`live` set to 0, and readers skip it unless they ask. A GDELT poll can bring
+hundreds of items, which is 16 minutes of work at 25 requests a minute. So the
+thread does not go oldest first:
+
+1. Items recorded in the last ten minutes go first, newest first. A Fed headline
+   that arrives in the middle of a GDELT burst is labelled next, and is live.
+2. Older items, the backlog, go oldest first, behind them.
+3. After four labels from the last ten minutes, the next one goes to the
+   backlog if it has anything. Fresh items can keep arriving for ever, and the
+   backlog must still move.
+
+The first start on a database that was recorded before the classifier existed
+labels that whole backlog, and none of those labels is live. The thread keeps
+the items to label in memory and reads only new ones after the first pass. It is
+the only writer of labels and commits one label per transaction, so label ids
+grow in commit order.
 
 **Feeds that do not answer are not polled.** The Treasury press feed in
 `daemons/rss_feeds.yaml` (`home.treasury.gov/rss/press`) answered 404 on
@@ -1143,6 +1185,65 @@ for row in db.execute('select source, max(ended_at), count(*) from run_log group
 recorder starts. A source serves its latest items only, so an hour in which the
 recorder was down is a gap in `run_log`, and a reader that requires that source
 for that hour gets `NoRecord`. That is correct: the gap is the truth.
+
+### The news API
+
+`news-api` serves `news.db` over HTTP on port 8817, bound like the servers
+(`NEMO_BIND_ADDR`), behind its own bearer token, `NEMO_NEWS_TOKEN`. It is not the
+MCP token: the trading agent holds this one and no other. It refuses to start
+without a token of at least 24 characters.
+
+```bash
+export NEMO_NEWS_TOKEN=$(openssl rand -hex 32)   # or put it in ../.env
+docker compose --env-file ../.env up -d news-api
+curl -s -H "Authorization: Bearer $NEMO_NEWS_TOKEN" \
+  "http://127.0.0.1:8817/news/coverage?from=2026-12-15T14:00:00Z&to=2026-12-15T15:00:00Z"
+```
+
+**Read-only.** The app opens `news.db` with `mode=ro` and `query_only`, so no
+request can write a headline or a label. The volume is still mounted writable.
+SQLite in WAL mode needs to write the `-shm` file to read at all, and a
+read-only mount would fail every read.
+
+**Every response has `known_at`**: Nemo's UTC clock when the query ran. A caller
+that reads as of a time gives its own `known_at`. The API echoes it as `as_of`
+and refuses it (400) when it is later than Nemo's clock. A time with no
+timezone is refused too. The API never guesses a zone.
+
+| Endpoint | Takes | Returns |
+|---|---|---|
+| `GET /news` | `from`, `to`, `known_at`, `require`; optional `min_impact`, `markets`, `classifier_version`, `live_only` | Items recorded in the span and by `known_at`, oldest first, each with its newest visible label, and the coverage of every source |
+| `GET /news/labels` | `after`, `since`, `require`; optional `min_impact`, `markets`, `classifier_version`, `live_only`, `limit` | Labels with an id above `after`, in id order, each with its item. `more`, `next_after`, the coverage of every source from `since` to now, and `last_item_recorded_at` and `last_labelled_at` |
+| `GET /news/coverage` | `from`, `to` | Per source: interval, polls, gaps |
+| `GET /health` | nothing, and no token | 200 when every source has a successful poll in its last three intervals, else 503 naming the stale sources. When the database cannot be read, 503 with the fixed body `{"status": "unreadable"}` and `known_at`; the cause goes to the log only |
+
+`require` is a comma-separated list of sources the caller cannot do without, for
+example `finnhub_general,edgar_8k,rss:fed-press`. It is required, and an unknown
+name is a 400. A required source with a gap in the span makes the answer **409**,
+with the source and the gap. It is never an empty list. A source that is not
+required is reported in `coverage` and never blocks. GDELT is slow and fails
+often, so a caller should not require it.
+
+`/news/labels` is the live feed. The caller keeps the last label id it stored
+and sends it as `after`. `since` is the `known_at` of its previous call, so the
+coverage check runs over the time since then. `last_item_recorded_at` and
+`last_labelled_at` come from all items and all labels, not only the ones that
+passed the filters. When the first keeps moving and the second does not, the
+classifier is stuck. `limit` is 500 unless set, and at most 1000; `more` is true
+when another matching label waits past this page.
+
+`next_after` is the highest label id the read went through, whether the label
+matched the filters or not. Send it as `after` on the next call, and not the id
+of the last label returned. A poller with `min_impact=high` that gets no labels
+back still gets a `next_after` past the low ones it was shown, so it does not
+read them again. It equals `after` when nothing new was scanned. The read stops
+before a label that is not yet knowable, so the cursor never jumps one.
+
+An option that the endpoint does not take is a 400, and so is one given twice.
+`min_impct=high` would otherwise run unfiltered and look like a quiet answer.
+`min_impact` keeps that level and above, and it always keeps `unlabelled`.
+`live_only` is true unless the caller sends `false`; a label made long after its
+item is not live (see the recorder section above).
 
 ### Backing up `research-data`
 
@@ -1274,6 +1375,9 @@ docker compose --env-file ../.env up -d
 
 Then register the gateway, `http://<host>:8815/mcp/`, in the client, with the
 header `Authorization: Bearer $NEMO_MCP_TOKEN`.
+
+The news API uses its own token, `NEMO_NEWS_TOKEN`, in the same way and with the
+same 24-character minimum. See [The news API](#the-news-api).
 
 **A server with no token refuses to start.** Defaulting to open means one
 forgotten variable silently publishes every tool while the running server looks

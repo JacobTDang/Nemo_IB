@@ -31,6 +31,11 @@ MODULE_TO_DISTRIBUTION = {
     "lxml": "lxml", "mcp": "mcp", "numpy": "numpy", "pandas": "pandas",
     "pdfplumber": "pdfplumber", "requests": "requests",
     "trafilatura": "trafilatura", "yfinance": "yfinance",
+    # Not named in the server group. They reach the image as requirements of
+    # `mcp` (see its entry in uv.lock), so this adds no dependency.
+    # tools/mcp_http.py already imports both, for every MCP server, and
+    # news/api.py does the same for the news API.
+    "starlette": "mcp", "uvicorn": "mcp",
 }
 
 # The packages the image copies in. Kept in step with the Dockerfile's COPY.
