@@ -57,7 +57,7 @@ def _entry(element: Any) -> RawItem:
 def fetch(since: datetime, *,
           get: Callable[..., bytes] = http.get) -> List[RawItem]:
     """The newest 8-K filings. `since` is unused: the feed has no cursor."""
-    body = get(URL, params=PARAMS, headers=http.headers())
+    body = get(URL, params=PARAMS, headers=http.sec_headers())
     parser = etree.XMLParser(resolve_entities=False, no_network=True,
                              load_dtd=False, huge_tree=False, recover=False)
     try:

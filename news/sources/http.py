@@ -14,6 +14,7 @@ import httpx
 from news.sources import SourceError
 
 TIMEOUT_S = 20.0
+GENERIC_USER_AGENT = "Nemo news-recorder"
 
 
 def identity() -> str:
@@ -28,8 +29,20 @@ def identity() -> str:
 
 
 def headers() -> dict:
-    """A User-Agent with a real contact address, which SEC fair access needs."""
-    return {"User-Agent": f"Nemo news-recorder ({identity()})"}
+    """The User-Agent for every host that is not the SEC: it names the tool only.
+
+    A third-party feed keeps what a request tells it. It gets no name and no
+    address, and it needs no `SEC_EMAIL` to be asked.
+    """
+    return {"User-Agent": GENERIC_USER_AGENT}
+
+
+def sec_headers() -> dict:
+    """A User-Agent with a real contact address, which SEC fair access needs.
+
+    Only `edgar_8k` may send this.
+    """
+    return {"User-Agent": f"{GENERIC_USER_AGENT} ({identity()})"}
 
 
 def _where(url: str) -> str:
