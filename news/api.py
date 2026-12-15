@@ -1,15 +1,15 @@
 """news-api: a read-only HTTP view of `news.db`. `python -m news.api`.
 
-Every response carries `known_at`: Nemo's UTC clock when the query ran. A
-caller's own `known_at` (the time it reads as of) is echoed as `as_of` and can
-never be later than Nemo's clock, so a caller cannot read the future by lying
-about the time.
+Every answer from an endpoint carries `known_at`: Nemo's UTC clock when the query
+ran. A caller's own `known_at` (the time it reads as of) is echoed as `as_of` and
+can never be later than Nemo's clock, so a caller cannot read the future by
+lying about the time.
 
 A required source with a gap in the span answers 409 with the source and the
 gap. The API never answers "no news" for a span the recorder was not watching.
 Sources that are not required are reported with their coverage and never block.
 
-Every response also carries `classifier`: `groq` or `off`, read from the same
+Every answer from an endpoint also carries `classifier`: `groq` or `off`, read from the same
 `NEWS_CLASSIFIER` setting the recorder reads. With the classifier off no label
 is written, and a reader must not take an empty label feed for quiet news.
 """

@@ -558,6 +558,22 @@ def test_health_and_the_label_feed_say_when_the_classifier_is_off(writer):
     assert news(http).json()["classifier"] == "off"
 
 
+@pytest.mark.parametrize("kwargs, expected", [({}, "groq"), ({"classifier": "off"}, "off")])
+def test_a_400_answer_carries_the_classifier(writer, kwargs, expected):
+    http = serve(writer, **kwargs)
+    got = http.get("/news/labels", params={"after": 0, "since": z(at(0))}, headers=AUTH)
+    assert got.status_code == 400 and got.json()["error"] == "bad_request"
+    assert got.json()["classifier"] == expected
+
+
+@pytest.mark.parametrize("kwargs, expected", [({}, "groq"), ({"classifier": "off"}, "off")])
+def test_the_coverage_answer_carries_the_classifier(writer, kwargs, expected):
+    http = serve(writer, **kwargs)
+    got = http.get("/news/coverage", params={"from": z(at(0)), "to": z(at(30))},
+                   headers=AUTH)
+    assert got.status_code == 200 and got.json()["classifier"] == expected
+
+
 def test_a_stale_health_and_a_gap_answer_say_it_too(writer):
     poll_all(writer, skip=("gdelt",))
     app = api.create_app(NewsStore(writer.path, readonly=True), token=TOKEN,

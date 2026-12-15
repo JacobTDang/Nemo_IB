@@ -1103,7 +1103,8 @@ User-Agent; no other source sends them, and every other host gets only the
 User-Agent `Nemo news-recorder`), `FINNHUB_API_KEY`, `GROQ_API_KEY` for the
 impact labels, `NEWS_CLASSIFIER` (below), and `NEMO_DISCORD_OPS_WEBHOOK_URL` for
 its cards. It refuses to start when `SEC_EMAIL`, `FINNHUB_API_KEY`,
-`GROQ_API_KEY` or the webhook is empty, and the log names the setting.
+`GROQ_API_KEY` (unless `NEWS_CLASSIFIER` is `off`) or the webhook is empty, and
+the log names the setting.
 `NEMO_NEWS_DB` is fixed in the compose file at `/app/data/news.db`, on the
 `research-data` volume.
 
@@ -1119,6 +1120,11 @@ Both services get it from the same `.env` line, so recreate both after a change:
 # in ../.env: NEWS_CLASSIFIER=off
 docker compose --env-file ../.env up -d --force-recreate news-recorder news-api
 ```
+
+When you switch back to `groq` after a long time with the classifier off, the
+recorder labels the whole backlog at the rate limit of 25 requests a minute, and
+those labels are not live: each is made more than ten minutes after its item was
+recorded.
 
 **What it records.** Five sources, each polled on its own thread:
 `finnhub_general`, `rss:fed-press`, `rss:whitehouse-briefing` and `edgar_8k`
@@ -1231,14 +1237,17 @@ request can write a headline or a label. The volume is still mounted writable.
 SQLite in WAL mode needs to write the `-shm` file to read at all, and a
 read-only mount would fail every read.
 
-**Every response has `classifier`**: `groq` or `off`, from `NEWS_CLASSIFIER`, the
-setting the recorder reads. `off` means the recorder writes no label. Read an
+**Every answer from an endpoint has `classifier`**: `groq` or `off`, from
+`NEWS_CLASSIFIER`, the setting the recorder reads. A 401 from the token check and
+a 404 or 405 from the router are not answers from an endpoint and carry neither
+`classifier` nor `known_at`. This top-level `classifier` is not the `classifier`
+inside each label, which is the id of the model that wrote that label. `off` means the recorder writes no label. Read an
 empty `/news/labels`, or a `/news` with no label on its items, as "nothing was
 labelled", never as quiet news. `/health` stays 200 with the classifier off: it
 reports the sources, and the classifier is a choice and not a fault. The API
 refuses to start when the setting is neither `groq` nor `off`.
 
-**Every response has `known_at`**: Nemo's UTC clock when the query ran. A caller
+**Every answer from an endpoint has `known_at`**: Nemo's UTC clock when the query ran. A caller
 that reads as of a time gives its own `known_at`. The API echoes it as `as_of`
 and refuses it (400) when it is later than Nemo's clock. A time with no
 timezone is refused too. The API never guesses a zone.

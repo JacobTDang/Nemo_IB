@@ -199,7 +199,8 @@ class GroqClassifier:
         if not key:
             raise RuntimeError(
                 f"{KEY_ENV} is not set. The classifier cannot label news "
-                f"without it. Set {KEY_ENV} in the .env file.")
+                f"without it. Set {KEY_ENV} in the .env file, or run without "
+                f"labels on purpose with {MODE_ENV}=off.")
         return cls(key, **kwargs)
 
     def classify(self, headline: str) -> Classification:

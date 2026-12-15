@@ -303,6 +303,12 @@ def test_a_missing_key_raises_naming_it(monkeypatch):
         clf.GroqClassifier.from_env()
 
 
+def test_the_missing_key_message_names_the_explicit_way_to_run_without_one(monkeypatch):
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="NEWS_CLASSIFIER=off"):
+        clf.GroqClassifier.from_env()
+
+
 def test_a_blank_key_raises_naming_it(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "   ")
     with pytest.raises(RuntimeError, match="GROQ_API_KEY"):
