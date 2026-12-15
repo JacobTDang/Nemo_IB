@@ -20,7 +20,7 @@ import traceback
 from datetime import datetime, timedelta
 from typing import Any, Callable, List, Optional, Sequence
 
-from news.classifier import GroqClassifier, label_item
+from news.classifier import GroqClassifier, ProviderError, label_item
 from news.sources import PartialFetch, Source, SourceError, all_sources
 from news.store import NewsStore, _as_datetime, utc_now
 from research import discord_post
@@ -28,6 +28,10 @@ from research import discord_post
 JOB = "news-recorder"
 DOWN_AFTER = 3
 CLASSIFIER_IDLE_S = 5.0
+# After a refusal from the classifier's service the wait doubles from 5 seconds
+# to 5 minutes, and starts over at 5 seconds once a label is written.
+BACKOFF_START_S = 5.0
+BACKOFF_MAX_S = 300.0
 
 
 def _warn(message: str) -> None:
@@ -71,6 +75,16 @@ def poll_once(store: NewsStore, source: Source, *,
     return error
 
 
+def _send_card(post: Callable[[dict], None], payload: dict, what: str) -> bool:
+    """Post one card. A card that cannot be posted is printed, and False says so."""
+    try:
+        post(payload)
+    except discord_post.DiscordError as exc:
+        _warn(f"{what}: the #ops card was not posted: {exc}")
+        return False
+    return True
+
+
 class FailureWatch:
     """Post one #ops card when a source fails 3 polls in a row, one when it recovers.
 
@@ -86,12 +100,7 @@ class FailureWatch:
         self.down = failures >= DOWN_AFTER
 
     def _send(self, payload: dict) -> bool:
-        try:
-            self._post(payload)
-        except discord_post.DiscordError as exc:
-            _warn(f"{self.source}: the #ops card was not posted: {exc}")
-            return False
-        return True
+        return _send_card(self._post, payload, self.source)
 
     def observe(self, error: Optional[str]) -> None:
         if error is None:
@@ -125,20 +134,69 @@ def run_source(store: NewsStore, source: Source, post: Callable[[dict], None],
         stop.wait(max(0.0, source.interval_s - (monotonic() - began)))
 
 
-def run_classifier(store: NewsStore, classifier: Any, stop: Any, *,
+class ClassifierWatch:
+    """One #ops card when the classifier's service refuses it, one when it works again.
+
+    The first refusal posts at once, not after three: a bad key or a spent quota
+    does not clear by itself. A card that cannot be posted is retried at the
+    next refusal or the next label, so a Discord outage delays a card and never
+    drops it.
+    """
+
+    def __init__(self, post: Callable[[dict], None]):
+        self._post = post
+        self.down = False
+
+    def failed(self, error: str) -> None:
+        if self.down:
+            return
+        self.down = _send_card(self._post, discord_post.ops_message(
+            JOB, "the classifier cannot label: no label is written and the "
+                 "items stay queued", ok=False,
+            error=discord_post.redact(error)), "classifier")
+
+    def recovered(self) -> None:
+        if self.down and _send_card(self._post, discord_post.ops_message(
+                JOB, "the classifier is labelling again", ok=True), "classifier"):
+            self.down = False
+
+
+def run_classifier(store: NewsStore, classifier: Any, stop: Any,
+                   post: Callable[[dict], None], *,
                    now: Callable[[], datetime] = utc_now,
                    idle_s: float = CLASSIFIER_IDLE_S) -> None:
-    """Label every item that has no label, newest first, one label per transaction.
+    """Label every item that has no label, oldest first, one label per transaction.
+
+    Oldest first, so no item starves behind a burst. `after_id` is the last item
+    finished; every item up to it has a label, so each query starts there.
+
+    A `ProviderError` (a refused key, a quota, an outage) writes nothing. The
+    item stays queued and is tried again after a wait that doubles to five
+    minutes, and `post` gets one card when this starts and one when it ends.
 
     This thread is the only writer of `news_label`, which is what makes label ids
     grow in commit order.
     """
+    watch = ClassifierWatch(post)
+    after_id = 0
+    failures = 0
     while not stop.is_set():
-        pending = store.unlabelled(1)
+        pending = store.unlabelled(1, after_id=after_id)
         if not pending:
             stop.wait(idle_s)
             continue
-        label_item(store, classifier, pending[0], now=now)
+        try:
+            label_item(store, classifier, pending[0], now=now)
+        except ProviderError as exc:
+            failures += 1
+            delay = min(BACKOFF_MAX_S, BACKOFF_START_S * 2 ** min(failures - 1, 16))
+            _warn(f"classifier: {exc}; no label written, trying again in {delay:g} s")
+            watch.failed(str(exc))
+            stop.wait(delay)
+            continue
+        failures = 0
+        watch.recovered()
+        after_id = pending[0]["id"]
 
 
 def run(store: NewsStore, sources: Sequence[Source], post: Callable[[dict], None], *,
@@ -163,7 +221,7 @@ def run(store: NewsStore, sources: Sequence[Source], post: Callable[[dict], None
             for s in sources]
     if classifier is not None:
         jobs.append(("classifier",
-                     lambda: run_classifier(store, classifier, stop, now=now)))
+                     lambda: run_classifier(store, classifier, stop, post, now=now)))
     threads = [threading.Thread(target=guarded(name, target), name=name, daemon=True)
                for name, target in jobs]
     for thread in threads:

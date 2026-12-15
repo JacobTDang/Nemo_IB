@@ -88,6 +88,22 @@ class Coverage:
 
 
 @dataclass(frozen=True)
+class LabelPage:
+    """One page of the live feed.
+
+    `next_after` is the highest label id the read went through, whether the
+    label matched the filters or not. A caller that sends it as `after` on its
+    next call moves forward even when a filter matched nothing. It is the
+    caller's `after` when nothing new was scanned. `more` says another matching
+    label is waiting past this page.
+    """
+
+    labels: List[Dict[str, Any]]
+    next_after: int
+    more: bool
+
+
+@dataclass(frozen=True)
 class RawItem:
     """What a source adapter hands the store. `source_id` is the source's own id."""
 
@@ -489,19 +505,27 @@ class NewsStore:
                 count += 1
         return count
 
-    def unlabelled(self, limit: int = 1) -> List[Dict[str, Any]]:
-        """Items that have no label of any kind, newest first.
+    UNLABELLED_SQL = (
+        "SELECT i.* FROM news_item i WHERE i.id > ? AND NOT EXISTS ("
+        "  SELECT 1 FROM news_label l WHERE l.item_id = i.id) "
+        "ORDER BY i.id LIMIT ?")
 
-        Newest first, so a burst of items (a GDELT poll can bring hundreds)
-        delays the classifier's older work and not the headline that just
-        arrived. An item labelled `unlabelled` has a label and is not returned:
-        the classifier tries twice and does not try again.
+    def unlabelled(self, limit: int = 1, *, after_id: int = 0) -> List[Dict[str, Any]]:
+        """Items past `after_id` that have no label of any kind, oldest first.
+
+        Oldest first, so the item that has waited longest is labelled next and
+        none starves behind a burst (a GDELT poll can bring hundreds). The
+        classifier labels in id order and keeps the id of the last item it
+        finished as `after_id`: every item up to it has a label, so a call looks
+        only at what came after. The walk is a range search on the primary key
+        and each item is one probe of the label index. It does not read the
+        whole table on each call.
+
+        An item labelled `unlabelled` has a label and is not returned: that
+        label was written after two replies that did not parse.
         """
         with self._read() as conn:
-            rows = conn.execute(
-                "SELECT i.* FROM news_item i WHERE NOT EXISTS ("
-                "  SELECT 1 FROM news_label l WHERE l.item_id = i.id) "
-                "ORDER BY i.id DESC LIMIT ?", (limit,)).fetchall()
+            rows = conn.execute(self.UNLABELLED_SQL, (after_id, limit)).fetchall()
         return [_item_dict(row) for row in rows]
 
     def labels_after(self, label_id: int, require: Mapping[str, float], *,
@@ -510,7 +534,7 @@ class NewsStore:
                      markets: Optional[Sequence[str]] = None,
                      classifier_version: Optional[str] = None,
                      live_only: bool = True,
-                     limit: Optional[int] = None) -> List[Dict[str, Any]]:
+                     limit: Optional[int] = None) -> LabelPage:
         """Labels with `id > label_id`, in id order, each with its item.
 
         This is the live feed. A reader keeps the last id it stored and asks for
@@ -530,6 +554,13 @@ class NewsStore:
 
         `min_impact`, `markets`, `classifier_version` and `live_only` filter as
         in `items`. `limit` caps how many are returned.
+
+        The page carries `next_after`: the highest label id the read went
+        through, a dropped label included. A poller that filters sends it as
+        its next `after`, so a filter that matches nothing does not hold the
+        cursor in place. It stops before a label that is not yet knowable, and
+        it is `label_id` itself when nothing new was scanned. `more` is true
+        when `limit` cut the page and a further matching label is waiting.
         """
         if min_impact is not None and min_impact not in _RANK:
             raise ValueError(
@@ -548,6 +579,7 @@ class NewsStore:
             raise NoRecord(uncovered)
         wanted = {m.upper() for m in markets} if markets else set()
         found: List[Dict[str, Any]] = []
+        next_after, more = label_id, False
         with self._read() as conn:
             rows = conn.execute(
                 "SELECT i.*, l.id AS l_id, l.impact AS l_impact, "
@@ -560,18 +592,18 @@ class NewsStore:
             for row in rows:
                 if row["l_labelled_at"] > now_s:
                     break
-                if live_only and not row["l_live"]:
-                    continue
-                if classifier_version and row["l_version"] != classifier_version:
-                    continue
                 label = _label_dict(row)
-                if not _passes(label, min_impact, wanted):
-                    continue
-                found.append({"label_id": row["l_id"], "item": _item_dict(row),
-                              "label": label})
-                if limit is not None and len(found) >= limit:
-                    break
-        return found
+                if (not (live_only and not row["l_live"])
+                        and not (classifier_version
+                                 and row["l_version"] != classifier_version)
+                        and _passes(label, min_impact, wanted)):
+                    if limit is not None and len(found) >= limit:
+                        more = True
+                        break
+                    found.append({"label_id": row["l_id"],
+                                  "item": _item_dict(row), "label": label})
+                next_after = row["l_id"]
+        return LabelPage(found, next_after, more)
 
     def liveness(self, known_at: Optional[Moment] = None) -> Dict[str, Optional[str]]:
         """The newest `recorded_at` over every item and the newest `labelled_at`

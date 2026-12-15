@@ -416,57 +416,137 @@ from news import classifier as clf  # noqa: E402
 
 
 class StubClassifier:
-    """What `label_item` needs from a classifier: a name, a version, `classify`."""
+    """What `label_item` needs from a classifier: a name, a version, `classify`.
+
+    `answer` is a Classification, an exception to raise, or a function of the
+    call number that returns either. `on_call` runs first, with the call number.
+    """
 
     name, version = "groq:stub", "v-test"
 
-    def __init__(self, answer=None):
+    def __init__(self, answer=None, on_call=None):
         self.answer = answer or clf.Classification("high", ["MNQ"])
+        self.on_call = on_call
         self.seen = []
 
     def classify(self, headline):
         self.seen.append(headline)
-        if isinstance(self.answer, BaseException):
-            raise self.answer
-        return self.answer
+        if self.on_call:
+            self.on_call(len(self.seen))
+        answer = self.answer(len(self.seen)) if callable(self.answer) else self.answer
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
 
 
-def test_unlabelled_returns_items_with_no_label_newest_first(store):
+def label_rows(store):
+    import sqlite3
+
+    conn = sqlite3.connect(store.path)
+    try:
+        return conn.execute("SELECT item_id, impact FROM news_label ORDER BY id").fetchall()
+    finally:
+        conn.close()
+
+
+def test_unlabelled_returns_items_with_no_label_oldest_first(store):
     store.record([item(n) for n in (1, 2, 3)], recorded_at=T0)
     ids = [i["id"] for i in store.items(T0, T0, T0 + timedelta(hours=1), require={})]
     store.label(ids[1], impact="low", markets=[], classifier="groq:m",
                 classifier_version="v", labelled_at=T0)
-    assert [i["headline"] for i in store.unlabelled(10)] == ["Headline 3", "Headline 1"]
-    assert [i["headline"] for i in store.unlabelled(1)] == ["Headline 3"]
+    assert [i["headline"] for i in store.unlabelled(10)] == ["Headline 1", "Headline 3"]
+    assert [i["headline"] for i in store.unlabelled(1)] == ["Headline 1"]
+
+
+def test_unlabelled_starts_after_the_id_it_is_given(store):
+    store.record([item(n) for n in (1, 2, 3)], recorded_at=T0)
+    ids = [i["id"] for i in store.items(T0, T0, T0 + timedelta(hours=1), require={})]
+    assert [i["id"] for i in store.unlabelled(10, after_id=ids[0])] == ids[1:]
+    assert store.unlabelled(10, after_id=ids[-1]) == []
+
+
+def test_unlabelled_walks_the_primary_key_and_probes_the_label_index(store):
+    """Not a scan of every item on each call: the walk starts at `after_id`, and
+    each item is checked against the label index."""
+    import sqlite3
+
+    conn = sqlite3.connect(store.path)
+    try:
+        plan = " | ".join(row[3] for row in conn.execute(
+            "EXPLAIN QUERY PLAN " + NewsStore.UNLABELLED_SQL, (5, 1)))
+    finally:
+        conn.close()
+    assert "SEARCH i USING INTEGER PRIMARY KEY (rowid>?)" in plan, plan
+    assert "SCAN i" not in plan, plan
+    assert "idx_news_label_item" in plan, plan
 
 
 def test_an_item_labelled_unlabelled_is_not_picked_again(store):
     store.record([item(1)], recorded_at=T0)
     only = store.unlabelled(1)[0]
     store.label(only["id"], impact="unlabelled", markets=[], classifier="groq:m",
-                classifier_version="v", error="HTTP 503", labelled_at=T0)
+                classifier_version="v", error="not JSON", labelled_at=T0)
     assert store.unlabelled(5) == []
 
 
-def test_the_classifier_loop_labels_the_newest_first_one_label_each(store):
+def classify_loop(store, stub, stop, post, **kwargs):
+    kwargs.setdefault("now", Clock(T0 + timedelta(seconds=30)))
+    kwargs.setdefault("idle_s", 5.0)
+    return recorder.run_classifier(store, stub, stop, post, **kwargs)
+
+
+def test_the_classifier_loop_labels_the_oldest_first_one_label_each(store):
     store.record([item(n) for n in (1, 2, 3)], recorded_at=T0)
-    stub = StubClassifier()
-    stop = FakeStop(loops=1)
-    recorder.run_classifier(store, stub, stop, now=Clock(T0 + timedelta(seconds=30)),
-                            idle_s=5.0)
-    assert stub.seen == ["Headline 3", "Headline 2", "Headline 1"]
+    stub, stop = StubClassifier(), FakeStop(loops=1)
+    classify_loop(store, stub, stop, Poster())
+    assert stub.seen == ["Headline 1", "Headline 2", "Headline 3"]
     assert store.unlabelled(5) == []
     assert stop.delays == [5.0], "it waits when nothing is left to label"
 
 
-def test_the_classifier_loop_survives_a_failing_classifier(store):
+def test_an_item_that_keeps_arriving_behind_it_does_not_starve_the_oldest(store):
+    """Three new items land for each label written, so the queue only grows. The
+    oldest must still be labelled first, and in arrival order after it."""
+    store.record([item(n) for n in (1, 2, 3)], recorded_at=T0)
+    stop = FakeStop(loops=10 ** 6)
+    arrivals = iter(range(4, 10 ** 4))
+
+    def inflow(call):
+        store.record([item(next(arrivals)) for _ in range(3)], recorded_at=T0)
+        if call >= 12:
+            stop.set()
+
+    stub = StubClassifier(on_call=inflow)
+    classify_loop(store, stub, stop, Poster())
+    numbers = [int(h.split()[1]) for h in stub.seen]
+    assert numbers[0] == 1, "the oldest is labelled in the first cycle"
+    assert numbers == sorted(numbers) == list(range(1, 13)), "first in, first out"
+
+
+def test_the_loop_walks_forward_from_the_last_item_it_labelled(store):
+    """A high-water mark: every call after the first starts past the items that
+    are already done, so the cost of a call does not grow with the history."""
+    store.record([item(n) for n in (1, 2, 3)], recorded_at=T0)
+    ids = [i["id"] for i in store.items(T0, T0, T0 + timedelta(hours=1), require={})]
+    starts = []
+
+    class Spy(NewsStore):
+        def unlabelled(self, limit=1, *, after_id=0):
+            starts.append(after_id)
+            return super().unlabelled(limit, after_id=after_id)
+
+    classify_loop(Spy(store.path), StubClassifier(), FakeStop(loops=1), Poster())
+    assert starts == [0, ids[0], ids[1], ids[2]]
+
+
+def test_the_classifier_loop_labels_a_bad_reply_unlabelled_after_two_attempts(store):
     store.record([item(1), item(2)], recorded_at=T0)
-    stub = StubClassifier(clf.ClassifierError("Groq answered HTTP 503"))
-    recorder.run_classifier(store, stub, FakeStop(loops=1), now=Clock(T0), idle_s=1.0)
-    labels = [i["label"] for i in store.items(T0, T0, T0 + timedelta(hours=1),
-                                             require={})]
-    assert [lab["impact"] for lab in labels] == ["unlabelled", "unlabelled"]
+    stub = StubClassifier(clf.ClassifierError("the model's output is not JSON"))
+    post = Poster()
+    classify_loop(store, stub, FakeStop(loops=1), post)
+    assert [impact for _, impact in label_rows(store)] == ["unlabelled", "unlabelled"]
     assert len(stub.seen) == 4, "two attempts per item"
+    assert post.cards == [], "a bad reply is about one item; it is not an outage"
 
 
 def test_a_store_failure_in_the_classifier_loop_propagates(store):
@@ -477,8 +557,7 @@ def test_a_store_failure_in_the_classifier_loop_propagates(store):
             raise RuntimeError("disk full")
 
     with pytest.raises(RuntimeError, match="disk full"):
-        recorder.run_classifier(Broken(store.path), StubClassifier(),
-                                FakeStop(loops=1), now=Clock(), idle_s=1.0)
+        classify_loop(Broken(store.path), StubClassifier(), FakeStop(loops=1), Poster())
 
 
 def test_the_classifier_loop_stops_when_told_to(store):
@@ -486,8 +565,70 @@ def test_the_classifier_loop_stops_when_told_to(store):
     stop.set()
     stub = StubClassifier()
     store.record([item(1)], recorded_at=T0)
-    recorder.run_classifier(store, stub, stop, now=Clock(), idle_s=1.0)
+    classify_loop(store, stub, stop, Poster())
     assert stub.seen == []
+
+
+# ------------------------------------------------- the service is down, not the item
+
+def test_every_call_refused_with_401_writes_no_label_and_posts_one_card(store):
+    store.record([item(1), item(2)], recorded_at=T0)
+    stub = StubClassifier(clf.ProviderError("Groq answered HTTP 401: Invalid API Key"))
+    post, stop = Poster(), FakeStop(loops=6)
+    classify_loop(store, stub, stop, post)
+    assert label_rows(store) == [], "no row for an outage, so nothing is lost for good"
+    assert len(post.cards) == 1, "one card when it starts, not one per attempt"
+    assert "cannot label" in post.cards[0] and "401" in post.cards[0]
+    assert [i["headline"] for i in store.unlabelled(5)] == ["Headline 1", "Headline 2"]
+    assert set(stub.seen) == {"Headline 1"}, "it keeps trying the oldest, not skipping it"
+
+
+def test_the_backoff_doubles_from_five_seconds_and_stops_at_five_minutes(store):
+    store.record([item(1)], recorded_at=T0)
+    stub = StubClassifier(clf.ProviderError("Groq answered HTTP 429"))
+    stop = FakeStop(loops=10)
+    classify_loop(store, stub, stop, Poster())
+    assert stop.delays == [5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0, 300.0, 300.0, 300.0]
+
+
+def test_a_recovery_posts_one_card_and_the_queue_is_then_labelled(store):
+    store.record([item(1), item(2)], recorded_at=T0)
+    stub = StubClassifier(lambda call: clf.ProviderError("Groq answered HTTP 429")
+                          if call <= 3 else clf.Classification("medium", []))
+    post, stop = Poster(), FakeStop(loops=4)
+    classify_loop(store, stub, stop, post)
+    assert stop.delays == [5.0, 10.0, 20.0, 5.0], "three refusals, then it idles"
+    assert [impact for _, impact in label_rows(store)] == ["medium", "medium"]
+    assert len(post.cards) == 2
+    assert "cannot label" in post.cards[0] and "labelling again" in post.cards[1]
+
+
+def test_the_backoff_starts_over_after_a_recovery(store):
+    store.record([item(1), item(2)], recorded_at=T0)
+    answers = {1: clf.ProviderError("HTTP 429"), 2: clf.Classification("low", []),
+               3: clf.ProviderError("HTTP 429"), 4: clf.ProviderError("HTTP 429")}
+    stub = StubClassifier(lambda call: answers.get(call, clf.Classification("low", [])))
+    post, stop = Poster(), FakeStop(loops=4)
+    classify_loop(store, stub, stop, post)
+    assert stop.delays[:3] == [5.0, 5.0, 10.0]
+    assert len(post.cards) == 4, "down, up, down, up"
+
+
+def test_a_card_that_cannot_be_posted_is_retried_at_the_next_failure(store, capsys):
+    store.record([item(1)], recorded_at=T0)
+    stub = StubClassifier(clf.ProviderError("Groq answered HTTP 403"))
+    post = Poster(fail=1)
+    classify_loop(store, stub, FakeStop(loops=3), post)
+    assert len(post.cards) == 1, "the second failure posted what the first could not"
+    assert "was not posted" in capsys.readouterr().err
+
+
+def test_the_outage_is_printed_with_the_wait(store, capsys):
+    store.record([item(1)], recorded_at=T0)
+    classify_loop(store, StubClassifier(clf.ProviderError("Groq answered HTTP 401")),
+                  FakeStop(loops=1), Poster())
+    err = capsys.readouterr().err
+    assert "HTTP 401" in err and "5" in err
 
 
 def test_run_starts_the_classifier_beside_the_sources(store):
@@ -513,6 +654,8 @@ def test_a_dying_classifier_stops_the_process_with_a_failure(store, capsys):
                         classifier=StubClassifier())
     assert code == 1
     assert "classifier worker died" in capsys.readouterr().err
+
+
 # --------------------------------------------------------------------- --health
 
 def fresh_log(store, now, *, skip=()):
