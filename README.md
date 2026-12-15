@@ -599,9 +599,10 @@ a gap raises `NoRecord`. It never returns an empty list.
 The container is `healthy` while every required source has a successful poll in
 its last three intervals. `gdelt` is the one optional source. A reader can do
 without it, and GDELT can refuse all requests from one address for hours. While
-only `gdelt` is stale, the container stays `healthy`, the recorder prints
-`degraded` to its log, and `news-api` answers `degraded` (see below).
-`nemo services` shows the container with the servers.
+only `gdelt` is stale, the container stays `healthy`, the health check prints
+`degraded` to the Docker health result (`docker inspect`, not `docker logs`), and
+`news-api` answers `degraded` (see below). `nemo services` shows the container
+with the servers.
 
 A poll that fails is data. The recorder writes it to `run_log` and prints it. A
 source that fails three polls in a row posts one card to the #ops channel. The
@@ -609,12 +610,13 @@ first good poll after that posts one more card. A poll that cannot read part of
 a response still keeps the entries that it could read, and the poll counts as
 failed.
 
-When GDELT answers HTTP 429 to every query of a poll, the recorder waits before
-it asks again. The wait is 15 minutes, then 30, 60 and 120, and at most 240
+When a GDELT poll gets HTTP 429 and no query gets an answer, the recorder waits
+before it asks again. A single time-out or 5xx among the 429 answers does not
+change this. The wait is 15 minutes, then 30, 60 and 120, and at most 240
 minutes. The recorder still makes one `run_log` row for each poll. A poll that
-it skips is a failed poll, and its error text says `skipped`. A poll that
-GDELT does not refuse on every query sets the wait back to 15 minutes. GDELT
-that stays down posts one card to #ops, and not one card for each poll.
+it skips is a failed poll, and its error text says `skipped`. A poll that GDELT
+does not refuse sets the wait back to 15 minutes. GDELT that stays down posts
+one card to #ops, and not one card for each poll.
 
 The recorder refuses to start when `SEC_EMAIL`, `FINNHUB_API_KEY`,
 `GROQ_API_KEY` (unless `NEWS_CLASSIFIER` is `off`) or

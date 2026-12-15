@@ -88,7 +88,7 @@ def test_the_recorder_has_time_to_finish_a_poll_before_it_is_killed(recorder):
     assert grace.endswith("s") and int(grace[:-1]) >= 30
 
 
-def test_the_recorder_is_healthy_only_while_every_source_is_being_polled(recorder):
+def test_the_recorder_is_healthy_only_while_every_required_source_is_being_polled(recorder):
     check = recorder["healthcheck"]
     assert check["test"] == ["CMD", "python", "-m", "news.recorder", "--health"]
     assert int(check["start_period"].rstrip("s")) >= 120, \

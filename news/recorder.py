@@ -339,7 +339,8 @@ def check_health(*, now: Callable[[], datetime] = utc_now) -> int:
 
     A source is stale when it has no successful poll in the last 3 intervals.
     A stale optional source (GDELT) is printed as degraded and the exit is still
-    0, so the container stays healthy and the log still says what is wrong.
+    0, so the container stays healthy and the Docker health result (the stderr
+    of this check, shown by `docker inspect`) still says what is wrong.
 
     Reads `news.db` read-only and needs none of the keys the recorder starts
     with, so it answers the same way in the recorder's own container at any time.

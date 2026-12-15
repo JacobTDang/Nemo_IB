@@ -1137,14 +1137,15 @@ can answer HTTP 429 to every request from one address for hours. Each source
 carries an `optional` flag in `news/sources/__init__.py`, and `/health` and
 `--health` read it (see "How to check it" below).
 
-**GDELT backoff.** A GDELT poll is four queries. When all four get HTTP 429, the
-recorder stops asking for a while. The wait before the next request is 15
+**GDELT backoff.** A GDELT poll is four queries. When at least one gets HTTP 429
+and none gets an answer, the recorder stops asking for a while. A single
+time-out or 5xx among the 429 answers does not change this. A query that
+returns articles, none, or entries that are partly malformed is an answer. The wait before the next request is 15
 minutes (the next poll), then 30, 60, 120 and at most 240 minutes. A poll inside
 the wait makes no request. It writes a `run_log` row with `items` 0 and an error
 text that starts `SourceError: gdelt: poll skipped`, and it prints the same
 text. No skipped poll is a success, so `coverage` shows the gap as it is. Any
-poll that is not refused with 429 on every query sets the wait back to 15
-minutes. The wait is in memory: a restart asks again at once, with one poll of
+poll that is not refused in this way sets the wait back to 15 minutes. The wait is in memory: a restart asks again at once, with one poll of
 four requests.
 
 **Labels.** One more thread in the same process labels every item that has no
@@ -1223,8 +1224,9 @@ required source is stale. It prints every stale source to stderr, so
 `docker inspect --format '{{json .State.Health}}' nemo-news-recorder` shows which
 one. When only an optional source (`gdelt`) is stale, it exits 0 and prints a line
 that starts `degraded: optional source`, so the container stays `healthy` and the
-log still says what is wrong. A recorder that is running and not recording is
-`unhealthy`; it is not restarted on its own. To see every source's last poll:
+health result still says what is wrong. The line is in the Docker health result
+that `docker inspect` shows, and not in `docker compose logs`. A recorder that is
+running and not recording is `unhealthy`; it is not restarted on its own. To see every source's last poll:
 
 ```bash
 docker compose --env-file ../.env exec news-recorder python -c "

@@ -169,20 +169,33 @@ def test_a_429_on_every_query_is_a_rate_limit():
     assert len(fake.calls) == 4, "every query is still asked"
 
 
-def test_a_429_on_some_queries_is_not_a_rate_limit():
-    answered = answers(**{
-        "tariff OR tariffs": refused(429),
-        '"gold price"': refused(429),
-        '"stock market" (selloff OR rally OR crash)': refused(500)})
+@pytest.mark.parametrize("other", [
+    refused(500),
+    SourceError("api.gdeltproject.org/api/v2/doc/doc: ReadTimeout")])
+def test_a_429_with_a_failure_of_another_kind_and_no_answer_is_a_rate_limit(other):
+    """A single time-out or 5xx among the refusals must not defeat the backoff."""
+    fake = Fake({**{q: refused(429) for q in gdelt.QUERIES}, gdelt.QUERIES[1]: other})
+    with pytest.raises(gdelt.RateLimited):
+        fake.fetch()
+
+
+@pytest.mark.parametrize("answered", [
+    {"articles": []},
+    {"articles": [article("Gold hits a record", "https://example.com/g")]},
+    {"articles": [{"url": "https://example.com/2"}]},     # read, with a bad entry
+], ids=["empty", "articles", "partly malformed"])
+def test_a_query_that_got_an_answer_means_it_is_not_a_rate_limit(answered):
+    """GDELT answered one query, so it is not refusing every request."""
+    fake = Fake(answers(**{q: refused(429) for q in gdelt.QUERIES[:3]},
+                        **{gdelt.QUERIES[3]: answered}))
     with pytest.raises(PartialFetch) as raised:
-        Fake(answered).fetch()
+        fake.fetch()
     assert not isinstance(raised.value, gdelt.RateLimited)
 
 
-def test_a_429_on_every_query_that_failed_is_not_a_rate_limit_while_one_succeeded():
-    answered = answers(**{q: refused(429) for q in gdelt.QUERIES[:3]})
+def test_failures_with_no_429_are_not_a_rate_limit():
     with pytest.raises(PartialFetch) as raised:
-        Fake(answered).fetch()
+        Fake({q: refused(500) for q in gdelt.QUERIES}).fetch()
     assert not isinstance(raised.value, gdelt.RateLimited)
 
 
@@ -206,6 +219,8 @@ class Source429:
 
 
 ALL_429 = {q: refused(429) for q in gdelt.QUERIES}
+ALL_500 = {q: refused(500) for q in gdelt.QUERIES}
+ONE_ANSWER = {**ALL_429, gdelt.QUERIES[3]: {"articles": []}}
 OK = {q: {"articles": []} for q in gdelt.QUERIES}
 
 
@@ -247,8 +262,11 @@ def test_a_skipped_poll_raises_and_makes_no_request():
 def test_a_skipped_poll_says_when_the_next_request_goes_out():
     backoff = gdelt.Backoff(Source429([ALL_429] * 4))
     refused_polls = 0
-    while refused_polls < 3:               # polls 0, 1 and 3 are asked; 2 is skipped
+    for _ in range(6):                     # polls 0, 1 and 3 are asked; 2 is skipped
         refused_polls += isinstance(poll(backoff), gdelt.RateLimited)
+        if refused_polls == 3:
+            break
+    assert refused_polls == 3
     for minutes in (45, 30, 15):           # the third refusal: wait 60 minutes
         assert f"next request in {minutes} min" in str(poll(backoff))
     assert isinstance(poll(backoff), gdelt.RateLimited), "then it asks again"
@@ -267,17 +285,34 @@ def test_a_success_ends_the_wait():
         "after a success the first refusal waits one poll, not four"
 
 
-def test_a_failure_that_is_not_a_429_on_every_query_ends_the_wait():
-    mixed = {**ALL_429, "tariff OR tariffs": refused(500)}
-    inner = Source429([ALL_429, ALL_429, mixed, ALL_429])
+@pytest.mark.parametrize("ended_by", [ALL_500, ONE_ANSWER], ids=["only 500s", "one answered"])
+def test_a_poll_that_is_not_a_refusal_ends_the_wait(ended_by):
+    """A failure of another kind ends the wait too: GDELT did not refuse the poll."""
+    inner = Source429([ALL_429, ALL_429, ended_by, ALL_429, ALL_429])
     backoff = gdelt.Backoff(inner)
-    poll(backoff), poll(backoff)
-    assert type(poll(backoff)) is SourceError   # skipped
-    got = poll(backoff)
+    poll(backoff), poll(backoff)                # polls 0 and 1: both refused
+    assert type(poll(backoff)) is SourceError   # poll 2: skipped
+    got = poll(backoff)                         # poll 3: asked again, not refused
     assert isinstance(got, PartialFetch) and not isinstance(got, gdelt.RateLimited)
     before = inner.requests
-    assert isinstance(poll(backoff), gdelt.RateLimited), "asked again at once"
-    assert inner.requests == before + 4
+    assert isinstance(poll(backoff), gdelt.RateLimited)   # poll 4: one refusal
+    assert isinstance(poll(backoff), gdelt.RateLimited), \
+        "after the reset the first refusal waits one poll, not four"
+    assert inner.requests == before + 8
+
+
+@pytest.mark.parametrize("refused_with", [
+    {**ALL_429, gdelt.QUERIES[1]: refused(500)},
+    {**ALL_429, gdelt.QUERIES[2]: SourceError("api.gdeltproject.org: ReadTimeout")}],
+    ids=["a 5xx", "a time-out"])
+def test_one_failure_among_the_429s_does_not_defeat_the_backoff(refused_with):
+    inner = Source429([refused_with] * 2)
+    backoff = gdelt.Backoff(inner)
+    assert isinstance(poll(backoff), gdelt.RateLimited)
+    assert isinstance(poll(backoff), gdelt.RateLimited)
+    skipped = poll(backoff)
+    assert type(skipped) is SourceError and "skipped" in str(skipped)
+    assert inner.requests == 8
 
 
 def test_an_error_that_is_not_a_source_error_is_a_bug_and_propagates():
