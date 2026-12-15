@@ -447,6 +447,24 @@ class NewsStore:
                 (source, known_s, known_s)).fetchone()
         return dict(row) if row else None
 
+    def poll_health(self, intervals: Mapping[str, float], now: Moment, *,
+                    within: int = 3) -> Dict[str, Dict[str, Any]]:
+        """Per source: its newest successful poll at `now`, and whether it is stale.
+
+        A source is stale when it has no successful poll, or its newest one
+        ended more than `within` intervals before `now`. Failed polls never keep
+        a source fresh. The container healthcheck and `/health` both read this.
+        """
+        now_s = iso_utc(now)
+        health: Dict[str, Dict[str, Any]] = {}
+        for name, interval in intervals.items():
+            row = self.last_success(name, now_s)
+            last = row["ended_at"] if row else None
+            stale = last is None or _seconds(now_s, last) > within * interval
+            health[name] = {"interval_s": interval, "last_success": last,
+                            "stale": stale}
+        return health
+
     def trailing_failures(self, source: str) -> int:
         """How many polls of `source`, newest first, failed before a success."""
         with self._read() as conn:

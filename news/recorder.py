@@ -10,7 +10,9 @@ process stops with a non-zero code and the container restarts.
 """
 from __future__ import annotations
 
+import argparse
 import signal
+import sqlite3
 import sys
 import threading
 import time
@@ -148,7 +150,37 @@ def _post_to_ops(payload: dict) -> None:
     discord_post.deliver("ops", [payload])
 
 
+def check_health(*, now: Callable[[], datetime] = utc_now) -> int:
+    """The container healthcheck: 0 when every source polled within 3 intervals.
+
+    Reads `news.db` read-only and needs none of the keys the recorder starts
+    with, so it answers the same way in the recorder's own container at any time.
+    """
+    store = NewsStore.from_env(readonly=True)
+    intervals = {s.name: s.interval_s for s in all_sources()}
+    try:
+        health = store.poll_health(intervals, now())
+    except sqlite3.Error as exc:
+        _warn(f"cannot read {store.path}: {type(exc).__name__}: {exc}")
+        return 1
+    stale = {name: info for name, info in health.items() if info["stale"]}
+    for name, info in stale.items():
+        _warn(f"{name}: no successful poll in the last {3 * info['interval_s']:.0f} "
+              f"seconds (last: {info['last_success']})")
+    return 1 if stale else 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m news.recorder",
+        description="Record news headlines into news.db until stopped.")
+    parser.add_argument(
+        "--health", action="store_true",
+        help="exit 0 when every source polled within three intervals, else 1; "
+             "for the container healthcheck")
+    args = parser.parse_args(argv)
+    if args.health:
+        return check_health()
     sources = all_sources()
     try:
         discord_post.webhook_url("ops")

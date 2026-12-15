@@ -381,3 +381,50 @@ def test_main_creates_the_database_and_runs_every_source(env, monkeypatch, tmp_p
                              "rss:whitehouse-briefing", "edgar_8k", "gdelt"]
     assert seen["path"] == str(tmp_path / "news.db")
     assert (tmp_path / "news.db").exists()
+
+
+# --------------------------------------------------------------------- --health
+
+def fresh_log(store, now, *, skip=()):
+    from news.sources import all_sources
+
+    for source in all_sources():
+        if source.name not in skip:
+            store.log_poll(source.name, now - timedelta(seconds=1), now, 1)
+
+
+def test_health_exits_zero_when_every_source_polled_inside_three_intervals(
+        store, monkeypatch, capsys):
+    monkeypatch.setenv("NEMO_NEWS_DB", store.path)
+    fresh_log(store, datetime.now(timezone.utc))
+    assert recorder.main(["--health"]) == 0
+
+
+def test_health_exits_one_naming_the_stale_sources(store, monkeypatch, capsys):
+    monkeypatch.setenv("NEMO_NEWS_DB", store.path)
+    fresh_log(store, datetime.now(timezone.utc), skip=("gdelt",))
+    assert recorder.main(["--health"]) == 1
+    err = capsys.readouterr().err
+    assert "gdelt" in err and "finnhub_general" not in err
+
+
+def test_health_needs_none_of_the_keys_the_recorder_needs_to_start(
+        store, monkeypatch):
+    for name in ("SEC_EMAIL", "FINNHUB_API_KEY", "GROQ_API_KEY",
+                 "NEMO_DISCORD_OPS_WEBHOOK_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NEMO_NEWS_DB", store.path)
+    fresh_log(store, datetime.now(timezone.utc))
+    assert recorder.main(["--health"]) == 0
+
+
+def test_health_on_a_missing_database_is_a_failure(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("NEMO_NEWS_DB", str(tmp_path / "nope.db"))
+    assert recorder.main(["--health"]) == 1
+    assert "nope.db" in capsys.readouterr().err
+
+
+def test_an_unknown_argument_is_refused(capsys):
+    with pytest.raises(SystemExit) as raised:
+        recorder.main(["--bogus"])
+    assert raised.value.code == 2

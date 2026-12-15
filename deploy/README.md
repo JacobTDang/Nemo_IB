@@ -1123,8 +1123,12 @@ the next poll, so an outage in Discord delays a card and never drops it. A
 restart in the middle of an outage does not post a second red card: the
 recorder reads the run log to see how many polls had already failed.
 
-**How to check it.** Every source has a row in `run_log` that is newer than twice
-its interval:
+**How to check it.** `docker compose ps` and `nemo services` show the recorder as
+`healthy` while every source has a successful poll in its last three intervals.
+The check is `python -m news.recorder --health`. It exits 1 and prints the stale
+sources to stderr, so `docker inspect --format '{{json .State.Health}}' nemo-news-recorder`
+shows which one. A recorder that is running and not recording is `unhealthy`; it is not
+restarted on its own. To see every source's last poll:
 
 ```bash
 docker compose --env-file ../.env exec news-recorder python -c "
