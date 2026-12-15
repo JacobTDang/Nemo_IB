@@ -303,6 +303,12 @@ def test_a_missing_key_raises_naming_it(monkeypatch):
         clf.GroqClassifier.from_env()
 
 
+def test_the_missing_key_message_names_the_explicit_way_to_run_without_one(monkeypatch):
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="NEWS_CLASSIFIER=off"):
+        clf.GroqClassifier.from_env()
+
+
 def test_a_blank_key_raises_naming_it(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "   ")
     with pytest.raises(RuntimeError, match="GROQ_API_KEY"):
@@ -313,6 +319,33 @@ def test_the_key_never_shows_in_a_repr(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", KEY)
     c = clf.GroqClassifier.from_env()
     assert KEY not in repr(c) and KEY not in str(vars(c))
+
+
+# ------------------------------------------------------------------ the switch
+
+def test_the_classifier_is_groq_unless_the_setting_says_otherwise(monkeypatch):
+    monkeypatch.delenv("NEWS_CLASSIFIER", raising=False)
+    assert clf.classifier_mode() == "groq"
+    monkeypatch.setenv("NEWS_CLASSIFIER", "")
+    assert clf.classifier_mode() == "groq"
+    monkeypatch.setenv("NEWS_CLASSIFIER", "groq")
+    assert clf.classifier_mode() == "groq"
+
+
+@pytest.mark.parametrize("value", ["off", "OFF", " Off "])
+def test_off_is_the_one_way_to_switch_the_classifier_off(monkeypatch, value):
+    monkeypatch.setenv("NEWS_CLASSIFIER", value)
+    assert clf.classifier_mode() == "off"
+
+
+@pytest.mark.parametrize("value", ["none", "false", "no", "0", "disabled", "groq,off", "gorq"])
+def test_any_other_value_is_refused_naming_the_setting_and_the_choices(monkeypatch, value):
+    monkeypatch.setenv("NEWS_CLASSIFIER", value)
+    with pytest.raises(RuntimeError) as raised:
+        clf.classifier_mode()
+    message = str(raised.value)
+    assert "NEWS_CLASSIFIER" in message and "groq" in message and "off" in message
+    assert repr(value) in message
 
 
 # ------------------------------------------------------------------ versions

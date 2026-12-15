@@ -1,13 +1,17 @@
 """news-api: a read-only HTTP view of `news.db`. `python -m news.api`.
 
-Every response carries `known_at`: Nemo's UTC clock when the query ran. A
-caller's own `known_at` (the time it reads as of) is echoed as `as_of` and can
-never be later than Nemo's clock, so a caller cannot read the future by lying
-about the time.
+Every answer from an endpoint carries `known_at`: Nemo's UTC clock when the query
+ran. A caller's own `known_at` (the time it reads as of) is echoed as `as_of` and
+can never be later than Nemo's clock, so a caller cannot read the future by
+lying about the time.
 
 A required source with a gap in the span answers 409 with the source and the
 gap. The API never answers "no news" for a span the recorder was not watching.
 Sources that are not required are reported with their coverage and never block.
+
+Every answer from an endpoint also carries `classifier`: `groq` or `off`, read from the same
+`NEWS_CLASSIFIER` setting the recorder reads. With the classifier off no label
+is written, and a reader must not take an empty label feed for quiet news.
 """
 from __future__ import annotations
 
@@ -25,6 +29,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from news.classifier import classifier_mode, parse_mode
 from news.sources import all_sources
 from news.store import IMPACTS, NewsStore, NoRecord, iso_utc, utc_now
 from tools.mcp_http import MIN_TOKEN_LENGTH, BearerAuthMiddleware
@@ -126,8 +131,11 @@ def _filters(given: Mapping[str, str]) -> Dict[str, Any]:
 
 def create_app(store: NewsStore, *, token: Optional[str],
                clock: Callable[[], datetime] = utc_now,
-               sources: Optional[Mapping[str, float]] = None) -> Starlette:
+               sources: Optional[Mapping[str, float]] = None,
+               classifier: Optional[str] = None) -> Starlette:
+    """`classifier` is `groq` or `off`; None reads `NEWS_CLASSIFIER`."""
     _check_token(token)
+    mode = classifier_mode() if classifier is None else parse_mode(classifier)
     if not Path(store.path).exists():
         raise RuntimeError(
             f"{store.path} is not there. Is the news recorder running, and is "
@@ -137,7 +145,8 @@ def create_app(store: NewsStore, *, token: Optional[str],
         else {s.name: s.interval_s for s in all_sources()})
 
     def reply(body: Dict[str, Any], status: int, now: datetime) -> JSONResponse:
-        return JSONResponse({"known_at": iso_utc(now), **body}, status_code=status)
+        return JSONResponse({"known_at": iso_utc(now), "classifier": mode, **body},
+                            status_code=status)
 
     def refuse(exc: BadRequest, now: datetime) -> JSONResponse:
         return reply({"error": "bad_request", "detail": str(exc)}, 400, now)

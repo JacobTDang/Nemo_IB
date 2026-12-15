@@ -32,6 +32,12 @@ that, never more.
 
 The version of a label is a hash of the prompt and the model. Change either and
 new labels carry a new version, and old labels stay as they were.
+
+The classifier can be switched off, with `NEWS_CLASSIFIER=off`, and only that
+way. The default is `groq`, and `groq` without a key refuses to start. A key
+that is missing never turns the classifier off. The recorder and the news API
+both read the setting, so a reader of the API can tell a record with no labels
+from a quiet one.
 """
 from __future__ import annotations
 
@@ -60,6 +66,8 @@ SERVICE_REFUSALS = frozenset({401, 403, 429})
 REJECTIONS_BEFORE_OUTAGE = 5
 MODEL = "llama-3.1-8b-instant"
 KEY_ENV = "GROQ_API_KEY"
+MODE_ENV = "NEWS_CLASSIFIER"
+MODES = ("groq", "off")
 RPM = 25
 TIMEOUT_S = 30.0
 ATTEMPTS = 2
@@ -98,6 +106,21 @@ class ProviderError(ClassifierError):
 class Classification:
     impact: str
     markets: List[str]
+
+
+def parse_mode(raw: Optional[str]) -> str:
+    """`groq` or `off`. Unset or empty is `groq`. Anything else is refused."""
+    value = (raw or "").strip().lower() or MODES[0]
+    if value not in MODES:
+        raise RuntimeError(
+            f"{MODE_ENV} is {raw!r}. It must be {MODES[0]!r} (the default: "
+            f"label through Groq) or {MODES[1]!r} (record headlines, label none)")
+    return value
+
+
+def classifier_mode() -> str:
+    """The classifier setting from the environment: `groq` or `off`."""
+    return parse_mode(os.environ.get(MODE_ENV))
 
 
 def version_of(prompt: str, model: str) -> str:
@@ -176,7 +199,8 @@ class GroqClassifier:
         if not key:
             raise RuntimeError(
                 f"{KEY_ENV} is not set. The classifier cannot label news "
-                f"without it. Set {KEY_ENV} in the .env file.")
+                f"without it. Set {KEY_ENV} in the .env file, or run without "
+                f"labels on purpose with {MODE_ENV}=off.")
         return cls(key, **kwargs)
 
     def classify(self, headline: str) -> Classification:

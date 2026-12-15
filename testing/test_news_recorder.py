@@ -374,6 +374,7 @@ def test_run_returns_zero_after_a_clean_stop(store):
 
 @pytest.fixture
 def env(monkeypatch, tmp_path):
+    monkeypatch.delenv("NEWS_CLASSIFIER", raising=False)
     monkeypatch.setenv("NEMO_NEWS_DB", str(tmp_path / "news.db"))
     monkeypatch.setenv("SEC_EMAIL", "test@example.com")
     monkeypatch.setenv("NAME", "Test Tester")
@@ -944,6 +945,81 @@ def test_a_dying_classifier_stops_the_process_with_a_failure(store, capsys):
                         classifier=StubClassifier())
     assert code == 1
     assert "classifier worker died" in capsys.readouterr().err
+
+
+# ------------------------------------------------------- NEWS_CLASSIFIER switch
+
+def test_main_starts_the_classifier_when_the_setting_says_groq(env, monkeypatch):
+    monkeypatch.setenv("NEWS_CLASSIFIER", "groq")
+    seen = {}
+    monkeypatch.setattr(recorder, "run",
+                        lambda store, sources, post, **kw: seen.update(kw) or 0)
+    assert recorder.main([]) == 0
+    assert seen["classifier"].name.startswith("groq:")
+
+
+def test_groq_without_a_key_still_refuses_to_start_when_the_setting_says_groq(
+        env, monkeypatch, capsys):
+    """A missing key never switches the classifier off. Only `off` does."""
+    monkeypatch.setenv("NEWS_CLASSIFIER", "groq")
+    monkeypatch.delenv("GROQ_API_KEY")
+    monkeypatch.setattr(recorder, "run", lambda *a, **k: pytest.fail("it started"))
+    assert recorder.main([]) == 2
+    assert "GROQ_API_KEY" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["none", "false", "no", "gorq"])
+def test_main_refuses_a_classifier_setting_that_is_neither_groq_nor_off(
+        env, monkeypatch, capsys, value):
+    monkeypatch.setenv("NEWS_CLASSIFIER", value)
+    monkeypatch.setattr(recorder, "run", lambda *a, **k: pytest.fail("it started"))
+    assert recorder.main([]) == 2
+    err = capsys.readouterr().err
+    assert "NEWS_CLASSIFIER" in err and "groq" in err and "off" in err
+
+
+@pytest.mark.parametrize("key", [None, "gsk_test_key_1234567890"])
+def test_off_runs_the_recorder_with_no_classifier_and_needs_no_key(
+        env, monkeypatch, capsys, key):
+    monkeypatch.setenv("NEWS_CLASSIFIER", "off")
+    if key is None:
+        monkeypatch.delenv("GROQ_API_KEY")
+    seen = {}
+
+    def fake_run(store, sources, post, **kwargs):
+        seen.update(kwargs, names=[s.name for s in sources])
+        return 0
+
+    monkeypatch.setattr(clf.GroqClassifier, "from_env",
+                        classmethod(lambda cls, **kw: pytest.fail("the classifier was built")))
+    monkeypatch.setattr(recorder, "run", fake_run)
+    assert recorder.main([]) == 0
+    assert seen["classifier"] is None
+    assert seen["names"], "the sources still run"
+    captured = capsys.readouterr()
+    off_lines = [line for line in captured.err.splitlines() if "classifier" in line]
+    assert len(off_lines) == 1, "one line says so, and no more"
+    assert "off" in off_lines[0] and "NEWS_CLASSIFIER" in off_lines[0]
+    assert "labelling with" not in captured.out, "the start line must not claim labels"
+    assert "recording" in captured.out
+
+
+def test_off_starts_no_classifier_thread_and_writes_no_label(store):
+    store.record([item(1)], recorded_at=T0)
+    names = []
+
+    class Spy(FakeSource):
+        def fetch(self, since):
+            names.append({t.name for t in recorder.threading.enumerate()})
+            return super().fetch(since)
+
+    spy = Spy("a", 60, [])
+    code = recorder.run(store, [spy], Poster(), stop=FakeStop(loops=2),
+                        now=Clock(T0 + timedelta(seconds=30)), classifier=None)
+    assert code == 0
+    assert names and all("classifier" not in seen for seen in names)
+    assert store.unlabelled(10, after_id=0), "the item is still waiting, by design"
+    assert label_rows(store) == []
 
 
 # --------------------------------------------------------------------- --health

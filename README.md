@@ -606,9 +606,22 @@ a response still keeps the entries that it could read, and the poll counts as
 failed.
 
 The recorder refuses to start when `SEC_EMAIL`, `FINNHUB_API_KEY`,
-`GROQ_API_KEY` or `NEMO_DISCORD_OPS_WEBHOOK_URL` is empty. A worker that dies of
-any other error stops the container, and `restart: unless-stopped` starts it
-again.
+`GROQ_API_KEY` (unless `NEWS_CLASSIFIER` is `off`) or
+`NEMO_DISCORD_OPS_WEBHOOK_URL` is empty. A worker that dies of any other error
+stops the container, and `restart: unless-stopped` starts it again.
+
+To run without a Groq key, set `NEWS_CLASSIFIER` to `off` in `.env`. The
+recorder then records headlines and writes no label, and `GROQ_API_KEY` is not
+needed. This is the only way to run without the key: a key that is missing never
+switches the classifier off. The default is `groq`, and any other value refuses
+to start. `news-api` reads the same setting and puts `"classifier": "off"` in its
+answers, so an empty label feed is not read as quiet news. Both services get the
+setting from the same `.env` line, so recreate both after a change:
+
+```bash
+cd deploy
+docker compose --env-file ../.env up -d --force-recreate news-recorder news-api
+```
 
 ```bash
 cd deploy
@@ -627,7 +640,8 @@ fresh headline is not held behind a burst. The recorder logs the queue depth
 once a minute.
 
 `news-api` serves the record on port 8817 with its own token, `NEMO_NEWS_TOKEN`.
-It is read-only. Every answer carries `known_at`, Nemo's own clock. A request
+It is read-only. Every answer from an endpoint carries `known_at`, Nemo's own
+clock. A request
 names the sources it cannot do without. When one of them has a gap in the span,
 the answer is a 409 with the gap. It is never an empty list.
 [`deploy/README.md`](deploy/README.md) lists the endpoints.
