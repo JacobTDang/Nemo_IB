@@ -970,9 +970,9 @@ services:
   # impact labels, and the ops webhook for the cards. It refuses to start if
   # SEC_EMAIL, FINNHUB_API_KEY, GROQ_API_KEY or the webhook is empty.
   #
-  # The classifier posts to #ops when Groq refuses it (a bad key, a spent
-  # quota, an outage) and again when it works. During the refusal it writes no
-  # label and the items stay queued.
+  # The classifier posts to #ops on the third refusal in a row from Groq (a
+  # bad key, a spent quota, an outage) and again when it works. During a
+  # refusal it writes no label and the items stay queued.
   #
   # `news.db` sits on research-data beside `pit.db`, and research-backup
   # copies both.

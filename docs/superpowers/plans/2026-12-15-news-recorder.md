@@ -158,7 +158,7 @@ Branch `news-api` from `news-recorder` in `.claude/worktrees/news-api`.
 
 ## Task 2.3: Classifier loop in the recorder
 
-- [ ] Write failing tests: every item with no label is labelled once, oldest first; one label per transaction; the loop survives a classifier failure (the label is `unlabelled`) and a store failure stops the process like any worker.
+- [ ] Write failing tests: every item with no label is labelled once: items inside the live window first, newest first, then the backlog oldest first, with one backlog label in every five so it never starves; a provider refusal (401, 403, 429, 5xx, a network error) writes no label, backs off, and posts #ops cards on the third refusal and on recovery; any other 4xx is an item failure; one label per transaction; the loop survives a classifier failure (the label is `unlabelled`) and a store failure stops the process like any worker.
 - [ ] Add `GROQ_API_KEY` to `news-recorder` in compose (and to the key tests). Implement as one more thread in `news.recorder`. Commit `Label new news items in the recorder`.
 
 ## Task 2.4: (no image change)

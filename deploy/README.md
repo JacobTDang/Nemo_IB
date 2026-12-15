@@ -1120,25 +1120,36 @@ new version and the old labels stay.
 
 Two kinds of failure, and they are not the same:
 
-- **A reply that does not match the schema** is about one item. It is tried once
-  more. After the second failure the item gets the impact `unlabelled` and the
-  error text. It is never `low`, so a reader that filters on impact cannot
-  mistake a bad reply for quiet news.
+- **A reply that does not match the schema, or a request Groq rejects** (400,
+  413, 422: Groq can answer 400 `json_validate_failed` for one headline alone)
+  is about one item. It is tried once more. After the second failure the item
+  gets the impact `unlabelled` and the error text. It is never `low`, so a
+  reader that filters on impact cannot mistake a failure for quiet news.
 - **A refusal from Groq** is about the service: a bad key (401, 403), a spent
-  quota (429), an outage (5xx), a timeout. No label is written, and the item
-  stays queued. The thread waits 5 seconds, then 10, 20 and so on up to 5
-  minutes, and tries the same item again. The first refusal posts one card to
-  #ops. The first label written after it posts one more. If this wrote
-  `unlabelled` for each item, one wrong key would fill the table with rows that
-  nothing labels again.
+  quota (429), an outage (5xx), a timeout or a network error. No label is
+  written, and the item stays queued. The thread waits 5 seconds, then 10, 20
+  and so on up to 5 minutes, and tries again. The third refusal in a row posts
+  one card to #ops. The first label written after that posts one more. One or
+  two refusals post nothing. A green card follows only a red one that went out.
+  If this wrote `unlabelled` for each item, one wrong key would fill the table
+  with rows that nothing labels again.
 
-The thread takes the oldest unlabelled item first, so no item waits behind a
-burst of newer ones. A GDELT poll can bring hundreds of items. At 25 requests a
-minute the later ones wait, and a label made more than ten minutes after its
-item was recorded has `live` set to 0. Readers skip it unless they ask. It also
-means the first start on a database that was recorded without the classifier
-labels the whole backlog, oldest first, before it reaches fresh items. The thread
-is the only writer of labels and commits one label per transaction, so label ids
+**The order.** A label made more than ten minutes after its item was recorded has
+`live` set to 0, and readers skip it unless they ask. A GDELT poll can bring
+hundreds of items, which is 16 minutes of work at 25 requests a minute. So the
+thread does not go oldest first:
+
+1. Items recorded in the last ten minutes go first, newest first. A Fed headline
+   that arrives in the middle of a GDELT burst is labelled next, and is live.
+2. Older items, the backlog, go oldest first, behind them.
+3. After four labels from the last ten minutes, the next one goes to the
+   backlog if it has anything. Fresh items can keep arriving for ever, and the
+   backlog must still move.
+
+The first start on a database that was recorded before the classifier existed
+labels that whole backlog, and none of those labels is live. The thread keeps
+the items to label in memory and reads only new ones after the first pass. It is
+the only writer of labels and commits one label per transaction, so label ids
 grow in commit order.
 
 **Feeds that do not answer are not polled.** The Treasury press feed in
