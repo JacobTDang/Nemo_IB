@@ -317,6 +317,10 @@ class NewsStore:
               error: Optional[str] = None,
               labelled_at: Optional[Moment] = None) -> int:
         """Write one label for an item, in its own transaction. Returns its id."""
+        if not classifier_version or not classifier_version.strip():
+            raise ValueError(
+                "a label needs a classifier_version (the prompt hash), so a "
+                "prompt change is told from the old labels")
         stamp = iso_utc(labelled_at if labelled_at is not None else utc_now())
         with self._write() as conn:
             item = conn.execute("SELECT recorded_at FROM news_item WHERE id = ?",
@@ -344,16 +348,88 @@ class NewsStore:
     # ---------------------------------------------------------------- reads
 
     def items(self, start: Moment, end: Moment, known_at: Moment, *,
-              require: Mapping[str, float]) -> List[Dict[str, Any]]:
-        """Items recorded in `[start, end]` and by `known_at`, oldest first."""
+              require: Mapping[str, float],
+              min_impact: Optional[str] = None,
+              markets: Optional[Sequence[str]] = None,
+              classifier_version: Optional[str] = None,
+              live_only: bool = True) -> List[Dict[str, Any]]:
+        """Items recorded in `[start, end]` and by `known_at`, oldest first.
+
+        Each item carries its newest label visible at `known_at` (`labelled_at
+        <= known_at`), or None. `live_only` (the default) hides a label made
+        more than ten minutes after its item was recorded, so a re-label by a
+        newer classifier cannot reach a reader who did not ask for it.
+        `classifier_version` keeps only that version's labels.
+
+        `require` maps each source the caller depends on to its poll interval in
+        seconds. A source with a gap in the span raises `NoRecord`. A caller
+        that depends on nothing passes `{}` on purpose.
+
+        `min_impact` and `markets` keep an item only when its label passes. An
+        `unlabelled` label passes both, because a classifier failure is never
+        read as low impact. An item with no visible label is dropped once either
+        filter is set.
+        """
+        if min_impact is not None and min_impact not in _RANK:
+            raise ValueError(
+                f"min_impact must be one of {sorted(_RANK)}, not {min_impact!r}")
         start_s, end_s, known_s = iso_utc(start), iso_utc(end), iso_utc(known_at)
         stop = min(end_s, known_s)
+        wanted = {m.upper() for m in markets} if markets else set()
+        rows = self._items_with_labels(start_s, stop, known_s, classifier_version,
+                                       live_only)
+        return [row for row in rows if _passes(row["label"], min_impact, wanted)]
+
+    def _items_with_labels(self, start_s: str, stop: str, known_s: str,
+                           classifier_version: Optional[str],
+                           live_only: bool) -> List[Dict[str, Any]]:
         with self._read() as conn:
             rows = conn.execute(
-                "SELECT * FROM news_item WHERE recorded_at >= ? AND "
-                "recorded_at <= ? ORDER BY recorded_at, id",
-                (start_s, stop)).fetchall()
-        return [{**_item_dict(row), "label": None} for row in rows]
+                "SELECT i.*, l.id AS l_id, l.impact AS l_impact, "
+                "l.markets AS l_markets, l.classifier AS l_classifier, "
+                "l.classifier_version AS l_version, "
+                "l.labelled_at AS l_labelled_at, l.live AS l_live, "
+                "l.error AS l_error "
+                "FROM news_item i LEFT JOIN news_label l ON l.id = ("
+                "  SELECT id FROM news_label WHERE item_id = i.id "
+                "  AND labelled_at <= :known "
+                "  AND (:version IS NULL OR classifier_version = :version) "
+                "  AND (:live = 0 OR live = 1) "
+                "  ORDER BY labelled_at DESC, id DESC LIMIT 1) "
+                "WHERE i.recorded_at >= :start AND i.recorded_at <= :stop "
+                "ORDER BY i.recorded_at, i.id",
+                {"known": known_s, "version": classifier_version,
+                 "live": int(live_only), "start": start_s, "stop": stop},
+            ).fetchall()
+        return [{**_item_dict(row), "label": _label_dict(row)} for row in rows]
+
+
+def _label_dict(row: sqlite3.Row) -> Optional[Dict[str, Any]]:
+    if row["l_id"] is None:
+        return None
+    return {
+        "id": row["l_id"], "impact": row["l_impact"],
+        "markets": json.loads(row["l_markets"]),
+        "classifier": row["l_classifier"],
+        "classifier_version": row["l_version"],
+        "labelled_at": row["l_labelled_at"], "live": bool(row["l_live"]),
+        "error": row["l_error"],
+    }
+
+
+def _passes(label: Optional[Dict[str, Any]], min_impact: Optional[str],
+            wanted: set) -> bool:
+    if min_impact is None and not wanted:
+        return True
+    if label is None:
+        return False
+    if label["impact"] == UNLABELLED:
+        return True
+    if min_impact is not None and _RANK[label["impact"]] < _RANK[min_impact]:
+        return False
+    if wanted and not wanted & {m.upper() for m in label["markets"]}:
+        return False
+    return True
 
 
 def _item_dict(row: sqlite3.Row) -> Dict[str, Any]:

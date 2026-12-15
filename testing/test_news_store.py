@@ -198,3 +198,181 @@ def test_iso_utc_is_fixed_width():
 
 def test_norecord_is_an_exception_type():
     assert issubclass(NoRecord, Exception)
+
+
+# ------------------------------------------------------------------- as of
+
+def test_an_item_recorded_after_known_at_is_invisible(store):
+    """An item published at 09:00 and recorded at 09:20 did not exist at 09:10."""
+    store.record([item(published_raw="2026-12-15T09:00:00-05:00")],
+                 recorded_at=at(20))
+    assert store.items(at(-60), at(60), at(10), require={}) == []
+    assert len(store.items(at(-60), at(60), at(20), require={})) == 1
+
+
+def test_published_time_is_never_the_filter(store):
+    """Published long ago, recorded now: a read of the recent span sees it."""
+    store.record([item(published_raw="2026-12-01T09:00:00-05:00")],
+                 recorded_at=at())
+    assert len(store.items(at(-1), at(1), at(1), require={})) == 1
+
+
+def test_the_span_filters_on_recorded_at_and_is_oldest_first(store):
+    store.record([item("c", source_id="3")], recorded_at=at(30))
+    store.record([item("a", source_id="1")], recorded_at=at(10))
+    store.record([item("b", source_id="2")], recorded_at=at(20))
+    rows = store.items(at(5), at(25), at(60), require={})
+    assert [r["headline"] for r in rows] == ["a", "b"]
+
+
+def test_a_time_without_a_zone_is_refused_by_a_read(store):
+    with pytest.raises(ValueError, match="timezone"):
+        store.items(datetime(2026, 12, 15), at(1), at(1), require={})
+
+
+def test_require_has_no_default(store):
+    """A caller that forgets coverage must fail, not get 'no news'."""
+    with pytest.raises(TypeError):
+        store.items(at(), at(1), at(1))
+
+
+# ------------------------------------------------------------------ labels
+
+def label(store, item_id, *, impact="high", markets=("MNQ",), version="v1",
+          minutes=1.0, error=None):
+    return store.label(item_id, impact=impact, markets=list(markets),
+                       classifier="groq:test", classifier_version=version,
+                       labelled_at=at(minutes), error=error)
+
+
+def test_a_label_written_after_known_at_is_invisible_but_its_item_is_not(store):
+    item_id, = store.record([item()], recorded_at=at())
+    label(store, item_id, minutes=5)
+    seen = store.items(at(-1), at(60), at(3), require={})
+    assert [r["id"] for r in seen] == [item_id]
+    assert seen[0]["label"] is None
+    assert store.items(at(-1), at(60), at(6), require={})[0]["label"]["impact"] == "high"
+
+
+def test_an_item_carries_its_label_fields(store):
+    item_id, = store.record([item()], recorded_at=at())
+    label(store, item_id, markets=("MNQ", "MGC"))
+    got = store.items(at(-1), at(60), at(60), require={})[0]["label"]
+    assert got["impact"] == "high"
+    assert got["markets"] == ["MNQ", "MGC"]
+    assert got["classifier"] == "groq:test"
+    assert got["classifier_version"] == "v1"
+    assert got["labelled_at"] == "2026-12-15T14:01:00.000000Z"
+    assert got["live"] is True
+    assert got["error"] is None
+
+
+def test_the_newest_visible_label_wins(store):
+    item_id, = store.record([item()], recorded_at=at())
+    label(store, item_id, impact="low", minutes=1)
+    label(store, item_id, impact="high", minutes=2)
+    assert store.items(at(-1), at(60), at(60), require={})[0]["label"]["impact"] == "high"
+    assert store.items(at(-1), at(60), at(1.5), require={})[0]["label"]["impact"] == "low"
+
+
+def test_a_label_for_an_unknown_item_is_refused(store):
+    with pytest.raises(ValueError, match="no news item"):
+        label(store, 999)
+
+
+@pytest.mark.parametrize("bad", ["urgent", "", "HIGH"])
+def test_an_unknown_impact_is_refused(store, bad):
+    item_id, = store.record([item()], recorded_at=at())
+    with pytest.raises(sqlite3.IntegrityError):
+        label(store, item_id, impact=bad)
+
+
+def test_a_label_without_a_classifier_version_is_refused(store):
+    item_id, = store.record([item()], recorded_at=at())
+    with pytest.raises(ValueError, match="classifier_version"):
+        label(store, item_id, version="")
+
+
+def test_a_label_inside_ten_minutes_is_live_and_a_later_one_is_not(store):
+    """A re-label of old items by a newer classifier was made with hindsight."""
+    item_id, = store.record([item()], recorded_at=at())
+    label(store, item_id, minutes=10)
+    label(store, item_id, minutes=10.01, version="v2")
+    labels = [store.items(at(-1), at(99), at(m), require={})[0]["label"]
+              for m in (10, 11)]
+    assert labels[0]["live"] is True
+    assert labels[1]["live"] is True, "the newest live label still wins"
+    everything = store.items(at(-1), at(99), at(99), require={}, live_only=False)
+    assert everything[0]["label"]["live"] is False
+    assert everything[0]["label"]["classifier_version"] == "v2"
+
+
+def test_live_only_is_the_default_and_hides_a_relabel(store):
+    item_id, = store.record([item()], recorded_at=at())
+    label(store, item_id, impact="low", minutes=1)
+    label(store, item_id, impact="high", minutes=600, version="v2")
+    default = store.items(at(-1), at(99), at(700), require={})[0]["label"]
+    assert (default["impact"], default["classifier_version"]) == ("low", "v1")
+    asked = store.items(at(-1), at(99), at(700), require={}, live_only=False)[0]
+    assert asked["label"]["impact"] == "high"
+
+
+def test_classifier_version_pins_the_label(store):
+    item_id, = store.record([item()], recorded_at=at())
+    label(store, item_id, impact="low", minutes=1, version="v1")
+    label(store, item_id, impact="high", minutes=2, version="v2")
+    one = store.items(at(-1), at(99), at(99), require={}, classifier_version="v1")
+    assert one[0]["label"]["impact"] == "low"
+    none = store.items(at(-1), at(99), at(99), require={}, classifier_version="v9")
+    assert none[0]["label"] is None
+
+
+def rows_for(store, **filters):
+    return [r["headline"] for r in store.items(at(-1), at(99), at(99),
+                                               require={}, **filters)]
+
+
+@pytest.fixture
+def labelled(store):
+    for n, (impact, markets) in enumerate([
+            ("high", ["MNQ"]), ("medium", ["MGC"]), ("low", ["MNQ"]),
+            ("unlabelled", []), (None, None)], start=1):
+        item_id, = store.record([item(f"h-{impact}", source_id=str(n))],
+                                recorded_at=at(n * 0.1))
+        if impact:
+            label(store, item_id, impact=impact, markets=markets or [],
+                  error="schema" if impact == "unlabelled" else None)
+    return store
+
+
+def test_no_filter_returns_everything_including_unlabelled(labelled):
+    assert rows_for(labelled) == ["h-high", "h-medium", "h-low",
+                                  "h-unlabelled", "h-None"]
+
+
+def test_min_impact_keeps_at_or_above_and_keeps_unlabelled(labelled):
+    """An item the classifier could not label is never read as low impact."""
+    assert rows_for(labelled, min_impact="high") == ["h-high", "h-unlabelled"]
+    assert rows_for(labelled, min_impact="medium") == [
+        "h-high", "h-medium", "h-unlabelled"]
+
+
+def test_an_item_with_no_label_is_dropped_when_a_filter_is_set(labelled):
+    assert "h-None" not in rows_for(labelled, min_impact="low")
+    assert "h-None" not in rows_for(labelled, markets=["MNQ"])
+
+
+def test_markets_matches_the_label_and_keeps_unlabelled(labelled):
+    assert rows_for(labelled, markets=["MGC"]) == ["h-medium", "h-unlabelled"]
+    assert rows_for(labelled, markets=["mnq"]) == ["h-high", "h-low", "h-unlabelled"]
+
+
+def test_the_unlabelled_error_is_kept(labelled):
+    rows = labelled.items(at(-1), at(99), at(99), require={})
+    bad = next(r for r in rows if r["headline"] == "h-unlabelled")
+    assert bad["label"]["error"] == "schema"
+
+
+def test_an_unknown_min_impact_is_refused(store):
+    with pytest.raises(ValueError, match="min_impact"):
+        store.items(at(), at(1), at(1), require={}, min_impact="urgent")
