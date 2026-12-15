@@ -9,6 +9,11 @@ A required source with a gap in the span answers 409 with the source and the
 gap. The API never answers "no news" for a span the recorder was not watching.
 Sources that are not required are reported with their coverage and never block.
 
+`/health` answers 200 `ok` when every source polled inside three intervals. Sources
+that are optional (GDELT) do not fail it: while only they are stale it answers 200
+`degraded` with the `stale` list, and a stale source that is not optional is 503
+`stale`. A store that cannot be read is 503 `unreadable`.
+
 Every answer from an endpoint also carries `classifier`: `groq` or `off`, read from the same
 `NEWS_CLASSIFIER` setting the recorder reads. With the classifier off no label
 is written, and a reader must not take an empty label feed for quiet news.
@@ -30,7 +35,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from news.classifier import classifier_mode, parse_mode
-from news.sources import all_sources
+from news.sources import all_sources, optional_names
 from news.store import IMPACTS, NewsStore, NoRecord, iso_utc, utc_now
 from tools.mcp_http import MIN_TOKEN_LENGTH, BearerAuthMiddleware
 
@@ -143,6 +148,7 @@ def create_app(store: NewsStore, *, token: Optional[str],
     intervals: Dict[str, float] = dict(
         sources if sources is not None
         else {s.name: s.interval_s for s in all_sources()})
+    optional = optional_names()
 
     def reply(body: Dict[str, Any], status: int, now: datetime) -> JSONResponse:
         return JSONResponse({"known_at": iso_utc(now), "classifier": mode, **body},
@@ -258,13 +264,16 @@ def create_app(store: NewsStore, *, token: Optional[str],
                   f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
             return reply({"status": "unreadable"}, 503, now)
         stale = [{"source": name, "interval_s": info["interval_s"],
-                  "last_success": info["last_success"]}
+                  "last_success": info["last_success"],
+                  "optional": name in optional}
                  for name, info in polled.items() if info["stale"]]
-        if stale:
+        if any(not entry["optional"] for entry in stale):
             return reply({"status": "stale", "stale": stale}, 503, now)
-        return reply({"status": "ok",
-                      "sources": {n: i["last_success"] for n, i in polled.items()}},
-                     200, now)
+        sources_seen = {n: i["last_success"] for n, i in polled.items()}
+        if stale:
+            return reply({"status": "degraded", "stale": stale,
+                          "sources": sources_seen}, 200, now)
+        return reply({"status": "ok", "sources": sources_seen}, 200, now)
 
     app = Starlette(routes=[
         Route("/news", news), Route("/news/labels", labels),

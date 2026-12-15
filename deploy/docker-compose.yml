@@ -992,11 +992,12 @@ services:
     # flight time to finish its write before the container is killed.
     stop_grace_period: 30s
     entrypoint: ["python", "-m", "news.recorder"]
-    # Healthy when every source has a successful poll in its last three
-    # intervals, read from news.db. `nemo services` holds every service without
-    # a profile to running-and-healthy, and a recorder that is up but has
-    # stopped recording is the failure this exists to show. start_period covers
-    # the first poll of each source, GDELT's included.
+    # Healthy when every required source has a successful poll in its last
+    # three intervals, read from news.db. GDELT is optional: while it is the
+    # only stale source the check still passes and prints "degraded". `nemo
+    # services` holds every service without a profile to running-and-healthy,
+    # and a recorder that is up but has stopped recording is the failure this
+    # exists to show. start_period covers the first poll of each source.
     healthcheck:
       test: ["CMD", "python", "-m", "news.recorder", "--health"]
       interval: 60s

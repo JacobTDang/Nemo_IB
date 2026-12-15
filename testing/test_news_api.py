@@ -491,13 +491,59 @@ def test_health_counts_only_successful_polls(writer):
     assert got.status_code == 503 and got.json()["stale"][0]["source"] == "edgar_8k"
 
 
-def test_a_source_never_polled_is_stale(writer):
-    poll_all(writer, skip=("gdelt",))
+def test_a_required_source_never_polled_is_stale(writer):
+    poll_all(writer, skip=("edgar_8k",))
     app = api.create_app(NewsStore(writer.path, readonly=True), token=TOKEN, clock=lambda: NOW)
     got = TestClient(app).get("/health")
     assert got.status_code == 503
-    assert got.json()["stale"] == [{"source": "gdelt", "interval_s": 900,
-                                    "last_success": None}]
+    assert got.json()["status"] == "stale"
+    assert got.json()["stale"] == [{"source": "edgar_8k", "interval_s": 60,
+                                    "last_success": None, "optional": False}]
+
+
+def serve_health(writer, *, skip, clock=lambda: NOW):
+    poll_all(writer, skip=skip)
+    app = api.create_app(NewsStore(writer.path, readonly=True), token=TOKEN, clock=clock)
+    return TestClient(app).get("/health")
+
+
+def test_an_optional_source_never_polled_is_degraded_and_still_200(writer):
+    got = serve_health(writer, skip=("gdelt",))
+    assert got.status_code == 200
+    body = got.json()
+    assert body["status"] == "degraded"
+    assert body["stale"] == [{"source": "gdelt", "interval_s": 900,
+                              "last_success": None, "optional": True}]
+    assert body["sources"]["gdelt"] is None
+    assert body["sources"]["finnhub_general"] is not None
+    assert body["known_at"] == "2026-12-15T14:30:00.000000Z" and body["classifier"] == "groq"
+
+
+def test_an_optional_source_that_stopped_answering_is_degraded_and_names_its_last_success(writer):
+    writer.log_poll("gdelt", at(-20.5), at(-20.0), 3)   # 50 minutes before NOW
+    writer.log_poll("gdelt", at(14.0), at(15.0), 0, error="HTTP 429")
+    got = serve_health(writer, skip=("gdelt",))
+    assert got.status_code == 200 and got.json()["status"] == "degraded"
+    stale, = got.json()["stale"]
+    assert stale["source"] == "gdelt" and stale["optional"] is True
+    assert stale["last_success"] == "2026-12-15T13:40:00.000000Z"
+
+
+def test_a_stale_required_source_is_503_even_when_an_optional_one_is_stale_too(writer):
+    got = serve_health(writer, skip=("gdelt", "rss:fed-press"))
+    assert got.status_code == 503
+    body = got.json()
+    assert body["status"] == "stale"
+    assert {(s["source"], s["optional"]) for s in body["stale"]} == {
+        ("gdelt", True), ("rss:fed-press", False)}, "the list keeps both, flagged"
+
+
+@pytest.mark.parametrize("name", [n for n in SOURCES if n != "gdelt"])
+def test_every_source_but_gdelt_is_required(tmp_path, name):
+    store = NewsStore(tmp_path / "news.db")
+    store.init_schema()
+    got = serve_health(store, skip=(name,))
+    assert got.status_code == 503 and got.json()["stale"][0]["source"] == name
 
 
 @pytest.mark.parametrize("last_minute, status", [(27.0, 200), (26.99, 503)])
@@ -575,7 +621,7 @@ def test_the_coverage_answer_carries_the_classifier(writer, kwargs, expected):
 
 
 def test_a_stale_health_and_a_gap_answer_say_it_too(writer):
-    poll_all(writer, skip=("gdelt",))
+    poll_all(writer, skip=("gdelt", "edgar_8k"))
     app = api.create_app(NewsStore(writer.path, readonly=True), token=TOKEN,
                          clock=lambda: NOW, classifier="off")
     http = TestClient(app)

@@ -1,13 +1,14 @@
 """The recorder loop: poll, log, and tell #ops when a source stays down."""
 from __future__ import annotations
 
+import itertools
 import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from news import recorder
-from news.sources import PartialFetch, SourceError
+from news.sources import HttpStatusError, PartialFetch, Source, SourceError, gdelt
 from news.store import NewsStore, RawItem
 from research import discord_post
 
@@ -1041,10 +1042,38 @@ def test_health_exits_zero_when_every_source_polled_inside_three_intervals(
 
 def test_health_exits_one_naming_the_stale_sources(store, monkeypatch, capsys):
     monkeypatch.setenv("NEMO_NEWS_DB", store.path)
-    fresh_log(store, datetime.now(timezone.utc), skip=("gdelt",))
+    fresh_log(store, datetime.now(timezone.utc), skip=("edgar_8k",))
     assert recorder.main(["--health"]) == 1
     err = capsys.readouterr().err
-    assert "gdelt" in err and "finnhub_general" not in err
+    assert "edgar_8k" in err and "finnhub_general" not in err
+
+
+def test_health_exits_zero_and_says_degraded_when_only_an_optional_source_is_stale(
+        store, monkeypatch, capsys):
+    monkeypatch.setenv("NEMO_NEWS_DB", store.path)
+    now = datetime.now(timezone.utc)
+    fresh_log(store, now, skip=("gdelt",))
+    store.log_poll("gdelt", now - timedelta(seconds=2), now, 0, error="HTTP 429")
+    assert recorder.main(["--health"]) == 0
+    err = capsys.readouterr().err
+    assert "degraded" in err and "gdelt" in err and "optional" in err
+    assert "finnhub_general" not in err
+
+
+def test_health_exits_one_when_a_required_and_an_optional_source_are_both_stale(
+        store, monkeypatch, capsys):
+    monkeypatch.setenv("NEMO_NEWS_DB", store.path)
+    fresh_log(store, datetime.now(timezone.utc), skip=("gdelt", "rss:fed-press"))
+    assert recorder.main(["--health"]) == 1
+    err = capsys.readouterr().err
+    assert "gdelt" in err and "rss:fed-press" in err
+
+
+def test_a_healthy_recorder_prints_nothing(store, monkeypatch, capsys):
+    monkeypatch.setenv("NEMO_NEWS_DB", store.path)
+    fresh_log(store, datetime.now(timezone.utc))
+    assert recorder.main(["--health"]) == 0
+    assert capsys.readouterr().err == ""
 
 
 def test_health_needs_none_of_the_keys_the_recorder_needs_to_start(
@@ -1067,3 +1096,59 @@ def test_an_unknown_argument_is_refused(capsys):
     with pytest.raises(SystemExit) as raised:
         recorder.main(["--bogus"])
     assert raised.value.code == 2
+
+
+# ----------------------------------------------- GDELT refused for ever: one card
+
+def gdelt_source(answer):
+    """The real GDELT adapter with its backoff, over a scripted HTTP answer."""
+    requests = []
+
+    def get(url, *, params=None, headers=None, **kwargs):
+        requests.append(params["query"])
+        result = answer()
+        if isinstance(result, Exception):
+            raise result
+        return json.dumps(result).encode()
+
+    inner = lambda since: gdelt.fetch(since, get=get, sleep=lambda s: None,
+                                      now=lambda: T0)
+    return Source("gdelt", 900, gdelt.Backoff(inner), optional=True), requests
+
+
+def refused_429():
+    return HttpStatusError(429, "api.gdeltproject.org/api/v2/doc/doc: HTTP 429")
+
+
+def test_every_skipped_gdelt_poll_is_a_failure_in_the_run_log(store, capsys):
+    source, requests = gdelt_source(refused_429)
+    clock = Clock()
+    for _ in range(8):
+        recorder.poll_once(store, source, now=clock)
+    assert store.trailing_failures("gdelt") == 8, "a skipped poll is a failed poll"
+    assert store.last_success("gdelt") is None, "no skipped poll is faked as a success"
+    assert len(requests) == 4 * 4, "polls 0, 1, 3 and 7 asked, the rest skipped"
+    assert "skipped" in capsys.readouterr().err
+
+
+def test_gdelt_refused_for_ever_posts_one_card_not_one_per_poll(store):
+    source, requests = gdelt_source(refused_429)
+    post = Poster()
+    stop = FakeStop(loops=60)
+    recorder.run_source(store, source, post, stop, now=Clock(), monotonic=lambda: 0.0)
+    assert len(post.cards) == 1
+    assert "gdelt failed **3** polls in a row" in post.cards[0] and "HTTP 429" in post.cards[0]
+    assert store.trailing_failures("gdelt") == 60
+    assert len(requests) == 4 * 7, "requests at polls 0, 1, 3, 7, 15, 31 and 47 only"
+
+
+def test_gdelt_answering_again_posts_the_one_green_card(store):
+    answers = itertools.chain([refused_429()] * 12, itertools.repeat({"articles": []}))
+    source, _ = gdelt_source(lambda: next(answers))
+    post = Poster()
+    stop = FakeStop(loops=20)
+    recorder.run_source(store, source, post, stop, now=Clock(), monotonic=lambda: 0.0)
+    assert len(post.cards) == 2
+    assert "failed **3** polls in a row" in post.cards[0]
+    assert "gdelt is polling again" in post.cards[1]
+    assert store.last_success("gdelt") is not None
