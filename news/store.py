@@ -29,7 +29,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 DEFAULT_DB = "db_cache/news.db"
 DB_ENV = "NEMO_NEWS_DB"
@@ -44,6 +44,7 @@ UNLABELLED = "unlabelled"
 _RANK = {"low": 1, "medium": 2, "high": 3}
 
 Moment = Union[datetime, str]
+Stamp = Union[datetime, str, Callable[[], Union[datetime, str]], None]
 
 
 class NoRecord(Exception):
@@ -162,11 +163,10 @@ CREATE TABLE IF NOT EXISTS news_item (
     published_raw  TEXT,
     published_utc  TEXT,
     recorded_at    TEXT NOT NULL,
-    supersedes     INTEGER REFERENCES news_item(id),
-    UNIQUE (source, source_id, headline, url)
+    supersedes     INTEGER REFERENCES news_item(id)
 );
 CREATE INDEX IF NOT EXISTS idx_news_item_recorded ON news_item(recorded_at, id);
-CREATE INDEX IF NOT EXISTS idx_news_item_source_id ON news_item(source, source_id);
+CREATE INDEX IF NOT EXISTS idx_news_item_source_id ON news_item(source, source_id, id);
 
 CREATE TABLE IF NOT EXISTS news_label (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -205,6 +205,13 @@ def _append_only_triggers() -> str:
                 f"BEFORE {verb} ON {table} BEGIN "
                 f"SELECT RAISE(ABORT, '{table} is append-only'); END;")
     return "\n".join(parts)
+
+
+def _stamp(given: Stamp) -> str:
+    """The stamp for a write: the moment given, the result of a clock, or now."""
+    if given is None:
+        return iso_utc(utc_now())
+    return iso_utc(given() if callable(given) else given)
 
 
 def _source_id(item: RawItem) -> str:
@@ -276,31 +283,35 @@ class NewsStore:
     # --------------------------------------------------------------- writes
 
     def record(self, items: Iterable[RawItem], *,
-               recorded_at: Optional[Moment] = None) -> List[int]:
+               recorded_at: Stamp = None) -> List[int]:
         """Write items the store has not seen. Returns the new row ids.
 
-        A row that matches an existing `(source, source_id, headline, url)` is
-        skipped. A row with the same `(source, source_id)` and a new headline or
-        URL is written with `supersedes` naming the latest earlier row.
+        An item is compared with the latest row for its `(source, source_id)`.
+        The same headline and URL is skipped. Any other headline or URL is
+        written with `supersedes` naming that latest row, and that includes a
+        return to an earlier headline: the source says A, then B, then A, and
+        the record must say so.
+
+        The timestamp is taken after the write lock is held, so no row can be
+        stamped earlier than one already committed. `recorded_at` is a moment
+        to use as given, or a clock to call once the lock is held.
         """
-        stamp = iso_utc(recorded_at if recorded_at is not None else utc_now())
         new_ids: List[int] = []
         with self._write() as conn:
+            stamp = _stamp(recorded_at)
             for item in items:
                 if not item.headline or not item.headline.strip():
                     raise ValueError(
                         f"an item from {item.source} has no headline")
                 sid = _source_id(item)
                 url = item.url or ""
-                exact = conn.execute(
-                    "SELECT 1 FROM news_item WHERE source = ? AND source_id = ? "
-                    "AND headline = ? AND url = ?",
-                    (item.source, sid, item.headline, url)).fetchone()
-                if exact:
-                    continue
                 earlier = conn.execute(
-                    "SELECT id FROM news_item WHERE source = ? AND source_id = ? "
+                    "SELECT id, headline, url FROM news_item "
+                    "WHERE source = ? AND source_id = ? "
                     "ORDER BY id DESC LIMIT 1", (item.source, sid)).fetchone()
+                if (earlier and earlier["headline"] == item.headline
+                        and earlier["url"] == url):
+                    continue
                 cursor = conn.execute(
                     "INSERT INTO news_item (source, source_id, headline, url, "
                     "body, tickers, published_raw, published_utc, recorded_at, "
@@ -315,14 +326,14 @@ class NewsStore:
     def label(self, item_id: int, *, impact: str, markets: Sequence[str],
               classifier: str, classifier_version: str,
               error: Optional[str] = None,
-              labelled_at: Optional[Moment] = None) -> int:
+              labelled_at: Stamp = None) -> int:
         """Write one label for an item, in its own transaction. Returns its id."""
         if not classifier_version or not classifier_version.strip():
             raise ValueError(
                 "a label needs a classifier_version (the prompt hash), so a "
                 "prompt change is told from the old labels")
-        stamp = iso_utc(labelled_at if labelled_at is not None else utc_now())
         with self._write() as conn:
+            stamp = _stamp(labelled_at)
             item = conn.execute("SELECT recorded_at FROM news_item WHERE id = ?",
                                 (item_id,)).fetchone()
             if item is None:
