@@ -621,8 +621,10 @@ and returns an impact and the markets that the headline can move. A reply that
 does not parse is `unlabelled`. It is never `low`. When Groq refuses the
 request (a bad key, a quota, an outage), the recorder writes no label, keeps the
 item queued, waits, tries again, and posts to the #ops channel after the third refusal in a
-row. Items from the last ten minutes are labelled first, so a fresh headline
-is not held behind a burst.
+row. Five rejected requests in a row, for example when Groq removes the model,
+are a refusal too. Items from the last ten minutes are labelled first, so a
+fresh headline is not held behind a burst. The recorder logs the queue depth
+once a minute.
 
 `news-api` serves the record on port 8817 with its own token, `NEMO_NEWS_TOKEN`.
 It is read-only. Every answer carries `known_at`, Nemo's own clock. A request

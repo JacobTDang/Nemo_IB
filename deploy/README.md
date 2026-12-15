@@ -1133,6 +1133,13 @@ Two kinds of failure, and they are not the same:
   two refusals post nothing. A green card follows only a red one that went out.
   If this wrote `unlabelled` for each item, one wrong key would fill the table
   with rows that nothing labels again.
+- **Five rejected requests in a row** are a refusal too. When Groq removes a
+  model, it answers 404 to every headline, and each 404 looks like a fault of
+  its item. The thread counts the 4xx that it takes for item failures since the
+  last HTTP 200. The fifth is a refusal, with the status and Groq's reason in
+  the error, and so is each one after it, until Groq accepts a request. At most
+  two items get `unlabelled` before it stops. To fix it, set a new model in
+  `news/classifier.py`. The items stay queued and are labelled after that.
 
 **The order.** A label made more than ten minutes after its item was recorded has
 `live` set to 0, and readers skip it unless they ask. A GDELT poll can bring
@@ -1148,9 +1155,14 @@ thread does not go oldest first:
 
 The first start on a database that was recorded before the classifier existed
 labels that whole backlog, and none of those labels is live. The thread keeps
-the items to label in memory and reads only new ones after the first pass. It is
-the only writer of labels and commits one label per transaction, so label ids
-grow in commit order.
+the items to label in memory, each as its id, its headline and its time, never
+its body. It reads only new ones after the first pass. It is the only writer of
+labels and commits one label per transaction, so label ids grow in commit order.
+
+The thread prints `classifier: queue depth N` to the log at the start and then
+once a minute. N is the number of items that wait for a label. A number that
+grows for an hour means the thread cannot keep up with the sources, or that it
+is in a backoff.
 
 **Feeds that do not answer are not polled.** The Treasury press feed in
 `daemons/rss_feeds.yaml` (`home.treasury.gov/rss/press`) answered 404 on

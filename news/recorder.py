@@ -33,8 +33,11 @@ CLASSIFIER_IDLE_S = 5.0
 # to 5 minutes, and starts over at 5 seconds once a label is written.
 BACKOFF_START_S = 5.0
 BACKOFF_MAX_S = 300.0
-# One label in this many comes from the backlog while fresh items keep arriving.
+# While fresh items keep arriving, four labels in a row go to the live window,
+# then one to the backlog: one label in five.
 BACKLOG_EVERY = 4
+# The classifier logs how many items wait for a label once in this many seconds.
+QUEUE_LOG_S = 60.0
 
 
 def _warn(message: str) -> None:
@@ -184,7 +187,8 @@ class LabelQueue:
       the backlog must still move.
 
     The items are held in memory, in id order, which is the order they were
-    recorded in. They are read once, past the highest id already loaded, so an
+    recorded in. Each is only its id, its headline and the time it was recorded,
+    never its body. They are read once, past the highest id already loaded, so an
     iteration reads only what is new. At the first iteration that is every item
     with no label. This is safe because the classifier thread is the only writer
     of `news_label`: an item it has not labelled is one nobody has.
@@ -210,6 +214,10 @@ class LabelQueue:
                 self._loaded = rows[-1]["id"]
             if len(rows) < self._chunk:
                 return
+
+    def depth(self) -> int:
+        """How many items wait for a label, the one picked last included."""
+        return len(self._items)
 
     def pick(self, now: datetime) -> Optional[Dict[str, Any]]:
         """The item to label next at `now`, or None. `done` takes it off."""
@@ -241,6 +249,7 @@ class LabelQueue:
 def run_classifier(store: NewsStore, classifier: Any, stop: Any,
                    post: Callable[[dict], None], *,
                    now: Callable[[], datetime] = utc_now,
+                   monotonic: Callable[[], float] = time.monotonic,
                    idle_s: float = CLASSIFIER_IDLE_S) -> None:
     """Label every item that has no label, one label per transaction.
 
@@ -254,13 +263,22 @@ def run_classifier(store: NewsStore, classifier: Any, stop: Any,
     more when a label is written after that. A fresh item that arrives during
     the wait is tried first.
 
+    The log gets the number of items waiting for a label at the start and then
+    once a minute, so a queue that grows is seen before it is a day behind. A
+    wait that is longer than a minute holds the line back until it ends.
+
     This thread is the only writer of `news_label`, which is what makes label ids
     grow in commit order.
     """
     watch = ClassifierWatch(post)
     queue = LabelQueue(store)
+    last_logged: Optional[float] = None
     while not stop.is_set():
         queue.refill()
+        tick = monotonic()
+        if last_logged is None or tick - last_logged >= QUEUE_LOG_S:
+            last_logged = tick
+            _warn(f"classifier: queue depth {queue.depth()}")
         item = queue.pick(now())
         if item is None:
             stop.wait(idle_s)

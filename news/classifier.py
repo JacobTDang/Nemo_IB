@@ -23,6 +23,13 @@ Any other 4xx (400, 413, 422) is about the request, and Groq can answer 400
 reply that does not parse: tried once more, then `unlabelled`. Treated as an
 outage it would be retried for ever and stop every label behind it.
 
+A model that Groq has removed answers 404 to every headline, though, and read as
+item failures that would fill the queue with `unlabelled` rows. So the client
+counts the 4xx it has taken for item failures since its last HTTP 200. The fifth
+raises `ProviderError`, with the status and Groq's reason, and so does each one
+after it until Groq answers a request. Two items are written `unlabelled` before
+that, never more.
+
 The version of a label is a hash of the prompt and the model. Change either and
 new labels carry a new version, and old labels stay as they were.
 """
@@ -49,6 +56,8 @@ URL = "https://api.groq.com/openai/v1/chat/completions"
 # A 4xx in this set is about the service: the key, the quota. Any other 4xx is
 # about the request and so about one item. A 3xx or a 5xx is the service.
 SERVICE_REFUSALS = frozenset({401, 403, 429})
+# That many such 4xx in a row, with no HTTP 200 between them, is an outage.
+REJECTIONS_BEFORE_OUTAGE = 5
 MODEL = "llama-3.1-8b-instant"
 KEY_ENV = "GROQ_API_KEY"
 RPM = 25
@@ -157,6 +166,7 @@ class GroqClassifier:
         self._transport = transport
         self._limiter = limiter if limiter is not None else RateLimiter()
         self._timeout = timeout
+        self._rejections = 0
         self.name = f"groq:{model}"
         self.version = version_of(prompt, model)
 
@@ -173,7 +183,8 @@ class GroqClassifier:
         """Label one headline.
 
         Raises `ProviderError` when the service fails, and `ClassifierError`
-        when its reply does not match the schema.
+        when its reply does not match the schema or Groq rejects this request.
+        The `REJECTIONS_BEFORE_OUTAGE`th rejection in a row is a `ProviderError`.
         """
         self._limiter.acquire()
         body = {"model": self.model, "temperature": 0, "max_tokens": MAX_TOKENS,
@@ -195,8 +206,13 @@ class GroqClassifier:
                        + self._detail(response))
             status = response.status_code
             if 400 <= status < 500 and status not in SERVICE_REFUSALS:
+                self._rejections += 1
+                if self._rejections >= REJECTIONS_BEFORE_OUTAGE:
+                    raise ProviderError(
+                        f"{message} ({self._rejections} rejected requests in a row)")
                 raise ClassifierError(message)
             raise ProviderError(message)
+        self._rejections = 0
         try:
             payload = response.json()
         except ValueError:
