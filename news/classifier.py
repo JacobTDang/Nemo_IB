@@ -7,9 +7,16 @@ prompt is modelled on `agent/Materiality_Classifier.py`'s, written for two
 futures markets.
 
 An item is labelled from its headline alone. A reply that does not match the
-schema, or a request that fails, is tried once more. After the second failure
-the item gets `impact = "unlabelled"` and the error, never "low": a reader that
-filters on impact must not read a classifier outage as quiet news.
+schema is tried once more. After the second failure the item gets `impact =
+"unlabelled"` and the error, never "low": a reader that filters on impact must
+not read a classifier failure as quiet news.
+
+That is for a failure about one item. A refused key (401, 403), a quota (429),
+an outage (5xx), a timeout: none of these is about the headline, and each would
+fail every item queued behind it. They raise `ProviderError`, no label is
+written, and the item stays queued for the recorder to retry after a backoff.
+Otherwise one bad key would fill the table with `unlabelled` rows that nothing
+labels again.
 
 The version of a label is a hash of the prompt and the model. Change either and
 new labels carry a new version, and old labels stay as they were.
@@ -34,7 +41,7 @@ from common.secret import Secret
 from news.store import NewsStore, utc_now
 
 URL = "https://api.groq.com/openai/v1/chat/completions"
-MODEL = "llama-3.3-70b-versatile"
+MODEL = "llama-3.1-8b-instant"
 KEY_ENV = "GROQ_API_KEY"
 RPM = 25
 TIMEOUT_S = 30.0
@@ -63,7 +70,11 @@ The value of "impact" is one of "high", "medium", "low"."""
 
 
 class ClassifierError(RuntimeError):
-    """One classification failed. The message holds no credential."""
+    """One classification failed, because of its reply. The message holds no credential."""
+
+
+class ProviderError(ClassifierError):
+    """The service failed, not the item: a refused key, a quota, an outage."""
 
 
 @dataclass(frozen=True)
@@ -151,7 +162,11 @@ class GroqClassifier:
         return cls(key, **kwargs)
 
     def classify(self, headline: str) -> Classification:
-        """Label one headline. Raises `ClassifierError` on any failure."""
+        """Label one headline.
+
+        Raises `ProviderError` when the service fails, and `ClassifierError`
+        when its reply does not match the schema.
+        """
         self._limiter.acquire()
         body = {"model": self.model, "temperature": 0, "max_tokens": MAX_TOKENS,
                 "response_format": {"type": "json_object"},
@@ -165,20 +180,20 @@ class GroqClassifier:
                     URL, json=body,
                     headers={"Authorization": f"Bearer {self._key.reveal()}"})
         except httpx.HTTPError as exc:
-            raise ClassifierError(
+            raise ProviderError(
                 f"Groq request failed: {type(exc).__name__}") from None
         if response.status_code != 200:
-            raise ClassifierError(
+            raise ProviderError(
                 f"Groq answered HTTP {response.status_code}"
                 + self._detail(response))
         try:
             payload = response.json()
         except ValueError:
-            raise ClassifierError("Groq's response is not JSON") from None
+            raise ProviderError("Groq's response is not JSON") from None
         try:
             content = payload["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError):
-            raise ClassifierError(
+            raise ProviderError(
                 "Groq's response has no message content") from None
         return _parse(content)
 
@@ -200,23 +215,30 @@ def label_item(store: NewsStore, classifier: Any, item: Dict[str, Any], *,
                now: Callable[[], datetime] = utc_now) -> int:
     """Label `item` and write the label. Returns the label id.
 
-    Two attempts. Both failing writes `unlabelled` with the errors. A store
-    failure, or any error that is not a `ClassifierError`, propagates.
+    Two attempts. A reply that does not match the schema twice writes
+    `unlabelled` with the errors. A `ProviderError` writes nothing and
+    propagates at once: the service refused, and a second request would only
+    refuse again. A store failure, or any error that is not a `ClassifierError`,
+    propagates too.
+
+    `now` is a clock. The store reads it once the write lock is held.
     """
     errors: List[str] = []
     for _ in range(ATTEMPTS):
         try:
             result = classifier.classify(item["headline"])
+        except ProviderError:
+            raise
         except ClassifierError as exc:
             errors.append(str(exc))
             continue
         return store.label(item["id"], impact=result.impact,
                            markets=result.markets, classifier=classifier.name,
                            classifier_version=classifier.version,
-                           labelled_at=now())
+                           labelled_at=now)
     error = " | ".join(errors)
     _warn(f"item {item['id']} is unlabelled: {error}")
     return store.label(item["id"], impact="unlabelled", markets=[],
                        classifier=classifier.name,
                        classifier_version=classifier.version, error=error,
-                       labelled_at=now())
+                       labelled_at=now)

@@ -121,23 +121,42 @@ def test_a_response_that_is_not_a_completion_raises(payload):
 
 
 def test_a_body_that_is_not_json_raises():
-    with pytest.raises(clf.ClassifierError, match="not JSON"):
+    with pytest.raises(clf.ProviderError, match="not JSON"):
         make(Wire(reply(b"<html>bad gateway</html>"))).classify("x")
 
 
-@pytest.mark.parametrize("status", [401, 429, 500, 503])
+@pytest.mark.parametrize("status", [401, 403, 429, 500, 503])
 def test_an_http_error_raises_with_the_status_and_never_the_key(status):
     echo = {"error": {"message": f"Invalid API Key {KEY}", "type": "x"}}
-    with pytest.raises(clf.ClassifierError, match=str(status)) as raised:
+    with pytest.raises(clf.ProviderError, match=str(status)) as raised:
         make(Wire(reply(echo, status))).classify("x")
     assert KEY not in str(raised.value)
 
 
 def test_a_transport_failure_raises_with_its_type_only():
     wire = Wire(httpx.ConnectError(f"cannot connect with {KEY}"))
-    with pytest.raises(clf.ClassifierError, match="ConnectError") as raised:
+    with pytest.raises(clf.ProviderError, match="ConnectError") as raised:
         make(wire).classify("x")
     assert KEY not in str(raised.value)
+
+
+def test_a_provider_error_is_a_classifier_error_but_a_bad_reply_is_not_a_provider_error():
+    assert issubclass(clf.ProviderError, clf.ClassifierError)
+    with pytest.raises(clf.ClassifierError) as raised:
+        make(Wire(reply(completion("not json")))).classify("x")
+    assert not isinstance(raised.value, clf.ProviderError), \
+        "a reply that does not parse is about one item, not about the service"
+
+
+@pytest.mark.parametrize("payload", [{}, {"choices": []}, {"choices": [{}]},
+                                     {"choices": [{"message": {}}]}, []])
+def test_an_envelope_with_no_message_is_a_provider_error(payload):
+    with pytest.raises(clf.ProviderError):
+        make(Wire(reply(payload))).classify("x")
+
+
+def test_the_model_is_the_free_tier_eight_billion_instant_model():
+    assert clf.MODEL == "llama-3.1-8b-instant"
 
 
 def test_every_request_goes_through_the_limiter():
@@ -278,17 +297,52 @@ def test_two_bad_replies_write_unlabelled_with_the_error_never_low(store):
     assert "critical" in label["error"] or "impact" in label["error"]
 
 
-def test_two_http_failures_write_unlabelled_with_the_status(store):
-    wire = Wire(reply({"error": {"message": "overloaded"}}, 503))
-    clf.label_item(store, make(wire), item_of(store), now=lambda: T0)
-    label = label_of(store)
-    assert label["impact"] == "unlabelled" and "503" in label["error"]
+@pytest.mark.parametrize("answer", [
+    reply({"error": {"message": "bad key"}}, 401),
+    reply({"error": {"message": "forbidden"}}, 403),
+    reply({"error": {"message": "rate limit"}}, 429),
+    reply({"error": {"message": "overloaded"}}, 503),
+    httpx.ReadTimeout("slow"),
+], ids=["401", "403", "429", "503", "timeout"])
+def test_an_outage_writes_no_label_and_leaves_the_item_queued(store, answer):
+    """A bad key or a quota is about the service, not the item. Writing
+    `unlabelled` for each item queued behind it would turn an hour's outage into
+    permanent rows that nothing ever labels again."""
+    wire = Wire(answer)
+    with pytest.raises(clf.ProviderError):
+        clf.label_item(store, make(wire), item_of(store), now=lambda: T0)
+    assert len(wire.requests) == 1, "no second attempt against a service that refused"
+    assert label_of(store) is None
+    assert [i["id"] for i in store.unlabelled(5)] == [item_of(store)["id"]]
+
+
+def test_an_outage_in_the_second_attempt_still_writes_nothing(store):
+    wire = Wire(reply(completion("not json")), reply({}, 429))
+    with pytest.raises(clf.ProviderError):
+        clf.label_item(store, make(wire), item_of(store), now=lambda: T0)
+    assert label_of(store) is None
 
 
 def test_the_unlabelled_error_is_printed(store, capsys):
-    wire = Wire(reply({"error": {"message": "overloaded"}}, 503))
+    wire = Wire(reply(completion("not json")))
     clf.label_item(store, make(wire), item_of(store), now=lambda: T0)
-    assert "503" in capsys.readouterr().err
+    assert "not JSON" in capsys.readouterr().err
+
+
+def test_the_label_stamp_is_a_clock_read_under_the_write_lock(store):
+    """label_item hands the clock to the store and does not read it first."""
+    seen = []
+
+    class Spy(NewsStore):
+        def label(self, item_id, **kwargs):
+            seen.append(kwargs["labelled_at"])
+            return super().label(item_id, **kwargs)
+
+    def clock():
+        return T0 + timedelta(minutes=1)
+
+    clf.label_item(Spy(store.path), make(Wire(reply(GOOD))), item_of(store), now=clock)
+    assert seen == [clock]
 
 
 def test_a_store_failure_is_not_swallowed(store):
