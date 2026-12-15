@@ -911,10 +911,11 @@ services:
     profiles: ["sync"]
     restart: "no"
     entrypoint: ["python", "-m", "research.backup_job"]
-    # The backup file is named `pit-<date>.db` off `datetime.date.today()`,
-    # which is local time. On a container an hour the other side of midnight
-    # that is a name for a day nobody backed up, and the fourteen-file window
-    # then keeps the wrong ones. TZ is pinned so today() is the UTC date.
+    # The backup files are named `pit-<date>.db` and `news-<date>.db`, from
+    # the date in UTC. A name from local time, on a container an hour the other
+    # side of midnight, is a name for a day nobody backed up, and the
+    # fourteen-file window of each store then keeps the wrong ones. TZ is
+    # pinned so the date is the UTC date.
     # The ops webhook is the only other key. The job posts one line after the
     # copy is on disk. A failed post does not delete the copy.
     environment:
@@ -954,6 +955,58 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # The news record: headlines from Finnhub, the Fed and White House feeds,
+  # EDGAR 8-Ks and GDELT, each stamped with the moment it was recorded. Always
+  # on, and not under the `sync` profile, so `up -d` starts it. The record only
+  # grows forward from the day it starts; a missed hour cannot be fetched
+  # back, so the service restarts on any crash and posts to #ops when a source
+  # stays down three polls in a row.
+  #
+  #   docker compose --env-file ../.env up -d news-recorder
+  #   docker compose --env-file ../.env logs --tail 50 news-recorder
+  #
+  # The keys are the ones its sources read: SEC_EMAIL and NAME for EDGAR,
+  # FINNHUB_API_KEY for Finnhub, and the ops webhook for the cards. It refuses
+  # to start if any of the three is empty. `news.db` sits on research-data
+  # beside `pit.db`, and research-backup copies both.
+  news-recorder:
+    image: ${NEMO_IMAGE:-nemo-data:local}
+    container_name: nemo-news-recorder
+    restart: unless-stopped
+    mem_limit: 384m
+    # A GDELT poll is four requests five seconds apart. Give the poll in
+    # flight time to finish its write before the container is killed.
+    stop_grace_period: 30s
+    entrypoint: ["python", "-m", "news.recorder"]
+    # Healthy when every source has a successful poll in its last three
+    # intervals, read from news.db. `nemo services` holds every service without
+    # a profile to running-and-healthy, and a recorder that is up but has
+    # stopped recording is the failure this exists to show. start_period covers
+    # the first poll of each source, GDELT's included.
+    healthcheck:
+      test: ["CMD", "python", "-m", "news.recorder", "--health"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 120s
+    environment:
+      <<: *clock-env
+      NEMO_NEWS_DB: /app/data/news.db
+      SEC_EMAIL: ${SEC_EMAIL:-}
+      NAME: ${NAME:-}
+      FINNHUB_API_KEY: ${FINNHUB_API_KEY:-}
+      NEMO_DISCORD_OPS_WEBHOOK_URL: ${NEMO_DISCORD_OPS_WEBHOOK_URL:-}
+    volumes:
+      - research-data:/app/data
+    tmpfs:
+      - /root/.edgar:rw,size=16m
+      - /app/db_cache:rw,size=16m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   # Survives `docker compose down` and container replacement. Back it up the
   # way you would any database: the contents are reconstructible from the
@@ -962,6 +1015,6 @@ volumes:
   # The record that cannot be rebuilt. congress-data is reconstructible from
   # the public filings at the cost of re-reading them; this one is not
   # reconstructible at any cost, because it is a record of what was known on a
-  # date. research-backup above copies it nightly; see deploy/README.md for the
-  # restore.
+  # date. research-backup above copies it nightly, `pit.db` and `news.db`; see
+  # deploy/README.md for the restore.
   research-data:

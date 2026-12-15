@@ -29,7 +29,12 @@ what analysts expected on a past Tuesday cannot be recovered by Thursday, and
 the vendor serves four quarters of consensus history however many are asked
 for. See [The scheduled jobs](#the-scheduled-jobs).
 
-Putting either in the tmpfs above would make its pipeline unusable, since every
+`/app/data/news.db`, also on `research-data`, written by the always-on
+`news-recorder`. It records headlines forward in time, each with the moment it
+was recorded. A past hour cannot be recorded afterwards, so it cannot be rebuilt
+either. See [The news recorder](#the-news-recorder).
+
+Putting any of them in the tmpfs above would make its pipeline unusable, since every
 restart would begin from nothing. Measured with the mounts in place: the image
 layer stays untouched apart from the `/etc/resolv.conf` and `/etc/hosts` that
 Docker manages itself.
@@ -1013,9 +1018,9 @@ refuses a session that has not happened yet rather than filing it as a holiday,
 so this fails loudly now; pinning both clocks is what stops it arising.
 
 `research-backup` gets the pin for a smaller reason of the same shape: it names
-its file `pit-<date>.db` from `date.today()`, which is local, so a container an
+its files `pit-<date>.db` and `news-<date>.db` from the date, so a container an
 hour the wrong side of midnight writes a name for a day nobody backed up and
-the fourteen-file window then keeps the wrong ones.
+the fourteen-file window of each store then keeps the wrong ones.
 
 ### Why the scan is chained to the recorder rather than timed after it
 
@@ -1080,10 +1085,69 @@ measured so far, the 8-K histories of 1,022 issuers, wrote 166MB in 23,000
 files: a full sweep fits under the cap, and a burst that does not is evicted
 rather than failed.
 
+### The news recorder
+
+`news-recorder` is a service, not a job. It is not under the `sync` profile,
+so `docker compose up -d` starts it, and `restart: unless-stopped` starts it
+again after a crash. It runs `python -m news.recorder` from the same image as
+the servers. It publishes no port and holds no bearer token.
+
+```bash
+cd /srv/nemo/deploy
+docker compose --env-file ../.env up -d news-recorder
+docker compose --env-file ../.env logs --tail 50 news-recorder
+```
+
+It holds four settings and no more: `SEC_EMAIL` and `NAME` (the EDGAR
+User-Agent; no other source sends them, and every other host gets only the
+User-Agent `Nemo news-recorder`), `FINNHUB_API_KEY`, and
+`NEMO_DISCORD_OPS_WEBHOOK_URL` for its cards. It refuses to start when `SEC_EMAIL`, `FINNHUB_API_KEY` or the webhook
+is empty, and the log names the setting. `NEMO_NEWS_DB` is fixed in the compose
+file at `/app/data/news.db`, on the `research-data` volume.
+
+**What it records.** Five sources, each polled on its own thread:
+`finnhub_general`, `rss:fed-press`, `rss:whitehouse-briefing` and `edgar_8k`
+every minute, and `gdelt` every fifteen minutes. Each poll writes one row to
+`run_log`, whether it worked or not. A failed poll prints its error to the log.
+
+**Feeds that do not answer are not polled.** The Treasury press feed in
+`daemons/rss_feeds.yaml` (`home.treasury.gov/rss/press`) answered 404 on
+2026-12-15, and the site names no other feed. The White House briefing-room
+feed also answered 404; its briefings and statements feed answers, so the
+recorder polls that one. Add a feed in `news/sources/rss.py`, and check with one
+`curl` that it answers first.
+
+**What #ops shows.** One red card when a source fails its third poll in a row,
+with the source name and the last error. One green card on its first good poll
+after that. A card that Discord refuses is printed to the log and sent again at
+the next poll, so an outage in Discord delays a card and never drops it. A
+restart in the middle of an outage does not post a second red card: the
+recorder reads the run log to see how many polls had already failed.
+
+**How to check it.** `docker compose ps` and `nemo services` show the recorder as
+`healthy` while every source has a successful poll in its last three intervals.
+The check is `python -m news.recorder --health`. It exits 1 and prints the stale
+sources to stderr, so `docker inspect --format '{{json .State.Health}}' nemo-news-recorder`
+shows which one. A recorder that is running and not recording is `unhealthy`; it is not
+restarted on its own. To see every source's last poll:
+
+```bash
+docker compose --env-file ../.env exec news-recorder python -c "
+import sqlite3
+db = sqlite3.connect('file:/app/data/news.db?mode=ro', uri=True)
+for row in db.execute('select source, max(ended_at), count(*) from run_log group by source'):
+    print(row)"
+```
+
+**The record cannot be fetched again.** `news.db` starts on the day the
+recorder starts. A source serves its latest items only, so an hour in which the
+recorder was down is a gap in `run_log`, and a reader that requires that source
+for that hour gets `NoRecord`. That is correct: the gap is the truth.
+
 ### Backing up `research-data`
 
-`research-daily` writes to `research-data`, a named volume holding one SQLite
-file. It survives `docker compose down` and container replacement, and it is
+`research-daily` writes to `research-data`, a named volume holding two SQLite
+files: `pit.db` and `news.db`. It survives `docker compose down` and container replacement, and it is
 the only thing here that cannot be rebuilt: the filings can be re-read from
 EDGAR at the cost of time, but what analysts expected on a past Tuesday is
 gone, and the vendor serves four quarters of consensus history however many you
@@ -1102,15 +1166,24 @@ obviously quiet window to copy in either, with six jobs on a schedule and the
 here from Python, and the same one the `sqlite3` CLI's `.backup` dot-command
 drives — takes a consistent snapshot of a database that is being written to.
 
+It copies both files each night: `pit.db` to `pit-<UTC date>.db` and `news.db`
+to `news-<UTC date>.db`. Each file has its own window of the last fourteen
+copies, so pruning one never touches the other.
+
 Backups land on a **host path**, `/srv/nemo/backups` by default and
 `NEMO_BACKUP_DIR` if you want another. Deliberately not a named volume: a named
 volume is destroyed by the same `docker compose down -v` this exists to survive.
 The job keeps the last fourteen and deletes the rest, because host disk is the
 one place here nothing else bounds.
 
-It refuses rather than writes an empty file if `/app/data/pit.db` is not there.
-A mistyped mount gives an empty `/app/data`, and a backup job whose failure mode
-is a valid-looking zero-row database is worse than no backup at all.
+It checks each source before it writes anything. The source must exist, must not
+be empty, must be a SQLite file, and must pass `PRAGMA quick_check`. A source
+that fails any check gets no copy, and no older copy of it is deleted. The other
+file is still copied. The job exits 1 and posts the file name to #ops. A mistyped
+mount gives an empty `/app/data`, and a backup job whose failure mode is a
+valid-looking zero-row database is worse than no backup at all. A copy is written
+under a temporary name and renamed, so a copy that failed half way never counts
+in the window of fourteen.
 
 **Copy it off the host.** A backup on the machine that dies is not a backup:
 
@@ -1149,6 +1222,10 @@ and restore into it — a restore that reports success and changes nothing. Run
 
 `--entrypoint` on both, because the image's entrypoint creates the session
 schema before running the command and neither of these wants that.
+
+To restore `news.db`, check `news-<date>.db` and copy it to `/app/data/news.db`
+in the same way. Stop the recorder first, because it writes all the time.
+`docker compose down` stops it with the other services.
 
 `cp` is correct **here** and wrong in the backup direction: nothing is writing
 the file during a restore, which is the entire difference.

@@ -319,6 +319,9 @@ The jobs run the same image on a schedule. Every job is a batch job under the
 `sync` profile. Therefore `docker compose up` starts none of them. A batch job
 with `restart: unless-stopped` becomes a loop.
 
+`news-recorder` is the one exception. It is not a job. It runs all the time. See
+[The news record](#the-news-record).
+
 ```bash
 cd deploy
 docker compose --env-file ../.env run --rm research-daily --bootstrap   # first four nights
@@ -550,6 +553,67 @@ converts the price back on the way in.
 A reader rebuilds the adjustment from the corporate actions that the reader
 could have known. Therefore a split announced in June cannot change what a May
 reader computed.
+
+### The news record
+
+`news-recorder` runs all the time and keeps a second SQLite file, `news.db`, on
+the `research-data` volume. The file holds headlines. Each headline carries the
+time that the recorder first saw it.
+
+The recorder polls five sources:
+
+| Source | Reads | Every |
+|---|---|---|
+| `finnhub_general` | Finnhub general market news | 60 seconds |
+| `rss:fed-press` | Federal Reserve press releases | 60 seconds |
+| `rss:whitehouse-briefing` | White House briefings and statements | 60 seconds |
+| `edgar_8k` | the EDGAR list of new 8-K filings | 60 seconds |
+| `gdelt` | GDELT news on four fixed topics | 15 minutes |
+
+The Treasury press feed does not answer, so the recorder does not poll it. A
+feed that does not answer is not a source.
+
+```
+news_item   one row per headline: the source, the headline, the link, the time
+            that the source published it (when it gives one), and the time
+            that the recorder recorded it
+run_log     one row per poll, with the error text when the poll failed
+```
+
+The record is append-only. A trigger refuses every `UPDATE` and `DELETE`. A
+source can change a headline later. The change becomes a new row that names the
+row it replaces.
+
+A reader gives a time, `known_at`. The reader sees only the rows that the
+recorder wrote at or before that time. A time that the source published is
+never a filter, because a source can publish an old item late.
+
+A quiet hour and a dead source look the same in a list of headlines. Therefore
+the poll log decides. A source covers a span when no two successful polls in the
+span are more than twice its interval apart. A read that requires a source with
+a gap raises `NoRecord`. It never returns an empty list.
+
+The container is `healthy` while every source has a successful poll in its last
+three intervals. `nemo services` shows it with the servers.
+
+A poll that fails is data. The recorder writes it to `run_log` and prints it. A
+source that fails three polls in a row posts one card to the #ops channel. The
+first good poll after that posts one more card. A poll that cannot read part of
+a response still keeps the entries that it could read, and the poll counts as
+failed.
+
+The recorder refuses to start when `SEC_EMAIL`, `FINNHUB_API_KEY` or
+`NEMO_DISCORD_OPS_WEBHOOK_URL` is empty. A worker that dies of any other error
+stops the container, and `restart: unless-stopped` starts it again.
+
+```bash
+cd deploy
+docker compose --env-file ../.env up -d news-recorder
+docker compose --env-file ../.env logs --tail 50 news-recorder
+```
+
+The recorder cannot fetch a past hour. The record starts on the day that the
+recorder starts. `research-backup` copies `news.db` every night, with `pit.db`.
 
 ## Tests
 
