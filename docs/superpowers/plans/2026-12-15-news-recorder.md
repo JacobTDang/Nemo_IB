@@ -6,7 +6,7 @@
 
 **Branches:** Phase 1 is branch `news-recorder`, PR base `main`. Phase 2 is branch `news-api`, cut from `news-recorder`, PR base `news-recorder`.
 
-**Tech stack:** Python 3.12, sqlite3 (WAL), httpx, stdlib `xml.etree`, starlette and uvicorn (already in the image through `mcp`), pytest. No new dependency (see "Dependency findings").
+**Tech stack:** Python 3.12, sqlite3 (WAL), httpx and lxml (both in the image's `server` group), starlette and uvicorn (in the image through `mcp`), pytest. No new dependency, and nothing is added to the image's dependency groups.
 
 ## Global constraints
 
@@ -21,7 +21,7 @@
 
 ## Spec changes folded in (from review, 2026-12-15)
 
-1. A span `[from, to]` is covered for a source when no gap between its consecutive successful polls is longer than 2 x that source's interval. The polls considered are the last success before `from` and every success up to `to` (clamped to `known_at`). `/news` and `/news/labels` take a required `require` parameter (comma list of sources). Only a required source can cause 409. The response reports coverage for every source.
+1. A span `[from, to]` is covered for a source when no gap between its consecutive successful polls is longer than 2 x that source's interval. The polls considered run from the last success at or before `from`, through every success in the span, to the first success after `to` (or to now when there is none yet), all as of `known_at`. `/news` and `/news/labels` take a required `require` parameter (comma list of sources). Only a required source can cause 409. The response reports coverage for every source.
 2. Every `/news` and `/news/labels` response carries a top-level `known_at`: Nemo's UTC clock when the query ran. For `/news` the caller's `known_at` stays required, must be `<=` Nemo's now, and is echoed as `as_of`.
 3. `GET /news/labels?after=<label_id>&min_impact=&markets=&require=` returns `{known_at, labels: [{label_id, item, label}]}` ordered by `label_id`, committed rows only. The classifier is the only label writer and writes one label per transaction, so ids grow in commit order. Documented and tested.
 4. `news_label.live` is true when `labelled_at - recorded_at <= 10 min`. `/news` takes optional `classifier_version` and `live_only`. A re-label of old items by a newer classifier is `live = false` and is excluded from reads unless the caller asks for it.
@@ -30,15 +30,24 @@ Choices where the review text leaves room (reported in the PR):
 
 - `live_only` defaults to **true**. A read that does not say otherwise never sees a re-label. `live_only=false` asks for them.
 - `require` must name at least one known source. An unknown name or an empty list is 400, not a silent skip of the coverage check.
-- Each RSS feed is its own source (`rss:<slug>`), so coverage and #ops cards name the feed that failed.
+- Each RSS feed is its own source (`rss:<slug>`, for example `rss:fed-press`), so coverage and #ops cards name the feed that failed.
 - `unlabelled` passes every `min_impact` and `markets` filter, so a classifier failure is never read as low impact. An item with no label at all is excluded when a filter is set.
 - `news_label` gets a nullable `error` column, for the "labelled `unlabelled` with the error" rule.
 
 ## Dependency findings
 
-- `feedparser`, `pyyaml`, `openai` and `ollama` are in `pyproject.toml` but not in the `server` group the image installs (`--only-group server`). The daemons cannot be imported in the image either: `daemons/` is not copied, and each daemon imports `feedparser` at module level, `news_watcher` installs signal handlers on import, and the fetch code in `gdelt_poller.py` and `rss_aggregator.py` returns `[]` or a bozo flag on failure, which the adapter rules forbid.
-- So the adapters reuse the daemons' endpoints, parameters, parsing rules and tests of the same shapes, but fetch with `httpx` and parse with `xml.etree`. They reuse `tools.web_search_server.sec_series._require_identity`, `tools.news_agregator.finnhub_utils.get_api_key` and `research.discord_post`. A test pins that every non-excluded feed in `daemons/rss_feeds.yaml` is in the adapter's list.
-- Phase 2 needs `openai` and `ollama` in the image for `agent.groq_template`. Task 2.4 checks whether adding both (already pinned in the main dependency list) to the `server` group re-locks cleanly. If it does not, Phase 2 stops there and reports it.
+- The image ships neither `daemons/` nor `agent/`. Its `server` group has no `feedparser`, `pyyaml`, `openai` or `ollama`. So the adapters live in `news/`, take the daemons' endpoints and parameters as a model, fetch with `httpx` and parse feeds with `lxml`. The feed list is a Python module. Where `gdelt_poller.py` returns `[]` on failure, the adapter raises.
+- The classifier is a thin `httpx` client for Groq's chat endpoint with its own 25 requests per minute limiter and a prompt modelled on `Materiality_Classifier`'s. It does not import `agent/`. A test pins its rate to `daemons.news_watcher.MATERIALITY_RPM`.
+- Adapters reuse `tools.web_search_server.sec_series._require_identity`, `tools.news_agregator.finnhub_utils.get_api_key`, `common.secret.Secret` and `research.discord_post`, all of which the image ships.
+
+## Feeds checked on 2026-12-15 (one GET each)
+
+| Feed | Answer | Decision |
+|---|---|---|
+| `https://www.federalreserve.gov/feeds/press_all.xml` | 200, RSS 2.0, 20 items, starts with a byte order mark | `rss:fed-press` |
+| `https://home.treasury.gov/rss/press` (from `daemons/rss_feeds.yaml`) | 404 | left out: it does not answer. Other Treasury feed paths tried also gave 404, and the press page has no feed link. |
+| `https://www.whitehouse.gov/briefing-room/feed/` | 404 (the site moved) | not used |
+| `https://www.whitehouse.gov/briefings-statements/feed/` | 200, RSS 2.0, 30 items | `rss:whitehouse-briefing` |
 
 ## File structure
 
@@ -50,9 +59,9 @@ Choices where the review text leaves room (reported in the PR):
 | `news/sources/http.py` | 1 | `get()`: one `httpx` call that raises `SourceError` without the URL's secrets. |
 | `news/sources/finnhub_general.py`, `rss.py`, `edgar_8k.py`, `gdelt.py` | 1 | One adapter each. |
 | `news/recorder.py` | 1, 2 | `poll_once`, `FailureWatch`, ops cards, thread loops, `main`. |
-| `news/classifier.py`, `news/limiter.py` | 2 | Groq labels. |
+| `news/classifier.py` | 2 | Groq client, limiter, prompt, labels. |
 | `news/api.py` | 2 | Starlette app, bearer auth, `/news`, `/news/labels`, `/news/coverage`, `/health`. |
-| `research/backup_job.py` | 2 | Also copies `news.db`. |
+| `research/backup_job.py` | 1 | Also copies `news.db` (`news-<UTC date>.db`, own 14-file window, `quick_check` before a copy is kept). |
 | `Dockerfile`, `deploy/docker-compose.yml`, `.env.example`, `README.md`, `deploy/README.md` | 1, 2 | Wiring and docs. |
 | `testing/test_news_*.py` | 1, 2 | Tests. |
 
@@ -94,10 +103,10 @@ Choices where the review text leaves room (reported in the PR):
 - [ ] Write failing tests against a recorded response (fixture in the test file): fields map to `RawItem` (`id` to `source_id`, `related` to tickers, epoch `datetime` to `published_raw`); a response that is not a list raises; an item without `headline` or `id` raises `PartialFetch` and keeps the good items; the key goes in the `X-Finnhub-Token` header and never in the URL or an error; a missing `FINNHUB_API_KEY` raises naming it.
 - [ ] Implement with `finnhub_utils.get_api_key()`. Commit `Add the Finnhub general news source`.
 
-## Task 1.6: `rss` (including Fed, Treasury, White House)
+## Task 1.6: `rss` (Fed and White House)
 
-- [ ] Write failing tests: RSS 2.0 and Atom parse (title, link, description or summary, pubDate or updated, guid or id); XML that does not parse raises; a root element that is neither raises; an entry without a title raises `PartialFetch`; the feed list holds the Federal Reserve, Treasury and White House feeds; every feed in `daemons/rss_feeds.yaml` is in the list unless named in a documented exclusion set (the two SEC feeds that `edgar_8k` or no market use covers, and a feed whose host is gone); slugs are unique.
-- [ ] Implement. Commit `Add RSS sources including the Fed, Treasury and White House`.
+- [ ] Write failing tests: RSS 2.0 and Atom parse with `lxml` from bytes (title, link, description or summary, pubDate or updated, guid or id), including a feed that starts with a byte order mark; XML that does not parse raises; a root element that is neither raises; an entry without a title raises `PartialFetch` and keeps the others; the feed list holds `rss:fed-press` and `rss:whitehouse-briefing`; the Fed URL equals the one in `daemons/rss_feeds.yaml`; slugs are unique; the parser refuses external entities and network access.
+- [ ] Implement. Commit `Add RSS sources for the Fed and the White House`.
 
 ## Task 1.7: `edgar_8k`
 
@@ -106,7 +115,7 @@ Choices where the review text leaves room (reported in the PR):
 
 ## Task 1.8: `gdelt`
 
-- [ ] Write failing tests with a recorded JSON response: articles map to items (`seendate` to `published_raw`, `title` to headline, no `source_id`); an article returned by two queries is one item with both tickers; `{}` is zero articles, not an error; a non-JSON body (GDELT's rate-limit text) raises; a failed query raises `PartialFetch` and keeps the other queries' items; queries are the three topics plus the watchlist; the timespan grows with `since`; requests are spaced 5 s apart through an injectable sleep.
+- [ ] Write failing tests with a recorded JSON response: articles map to items (`seendate` to `published_raw`, `title` to headline, no `source_id`); an article returned by two queries is one item with both tickers; `{}` is zero articles, not an error; a non-JSON body (GDELT's rate-limit text) raises; a failed query raises `PartialFetch` and keeps the other queries' items (a query returning `[]` for a failure is the daemon behaviour this replaces); the four fixed queries run, one request each; the timespan grows with `since`; requests are spaced 5 s apart through an injectable sleep.
 - [ ] Implement. Commit `Add the GDELT source`.
 
 ## Task 1.9: Recorder
@@ -118,9 +127,14 @@ Choices where the review text leaves room (reported in the PR):
 - [ ] Write failing tests for `main`: refuses to start naming `SEC_EMAIL`, `FINNHUB_API_KEY` or `NEMO_DISCORD_OPS_WEBHOOK_URL` when unset; a worker thread that dies stops the process with a non-zero code; the loop polls each source at its own interval and stops on the stop event (fake clock and fake sources).
 - [ ] Implement with `research.discord_post.ops_message` and `deliver("ops", ...)`. Commit `Add the news recorder loop and #ops cards`.
 
-## Task 1.10: Wiring and docs
+## Task 1.10: Backup of `news.db`
 
-- [ ] Write failing tests: the Dockerfile copies `news/` in both stages and imports `news.recorder` at build; compose has `news-recorder` (always on, `restart: unless-stopped`, no `sync` profile, `mem_limit`, `TZ`, volume `research-data`, tmpfs caps) with only keys its code reads; `test_compose_env_minimality` knows `news` as first-party and `news-recorder` posts to #ops; `testing/test_server_dependencies_are_declared.py` scans `news/`.
+- [ ] Write failing tests in `testing/test_backup_job.py` (or the existing backup test file): `news.db` is copied to `news-<UTC date>.db` beside `pit-<date>.db` with its own `news-*.db` 14-file window, so pruning one store never touches the other; a source that is missing, empty (0 bytes), not SQLite, or fails `PRAGMA quick_check` is refused before any copy is written and before any older copy is pruned, and the error names the file; one store failing does not stop the other's copy, and the job exits non-zero.
+- [ ] Implement in `research/backup_job.py`. The same check applies to `pit.db`. Update the `research-backup` comment in compose, `deploy/README.md` and the Discord card text. Commit `Back up news.db with pit.db`.
+
+## Task 1.11: Wiring and docs
+
+- [ ] Write failing tests: the Dockerfile copies `news/` in both stages (`COPY news/ ./news/`, `COPY --from=base /app/news /app/news`) and imports `news.recorder` at build; compose has `news-recorder` (always on, `restart: unless-stopped`, no `sync` profile, `mem_limit`, `TZ`, volume `research-data`, tmpfs caps) with only keys its code reads; `test_compose_env_minimality` knows `news` as first-party and `news-recorder` posts to #ops; `testing/test_server_dependencies_are_declared.py` scans `news/`.
 - [ ] Edit `Dockerfile`, `deploy/docker-compose.yml`, `.env.example` (`NEMO_NEWS_DB` is set in compose only), `README.md` (a short section; Simplified Technical English), `deploy/README.md` (what it records, the #ops cards, the first query to check it works, the backup note).
 - [ ] Run the whole offline suite and `ruff check .`. Commit `Wire the news recorder into the image, compose and docs`.
 - [ ] Mutation check: remove the 2 x interval rule, the `recorded_at <= known_at` filter, the label `labelled_at <= known_at` filter, the append-only triggers and the 3-in-a-row threshold one at a time; each must fail a named test. Restore each.
@@ -137,31 +151,30 @@ Branch `news-api` from `news-recorder` in `.claude/worktrees/news-api`.
 - [ ] Write failing tests: returns labels with `id > after` ordered by id, each with its item; filters `min_impact`, `markets`, `classifier_version`, `live_only` (default true); a label inside an uncommitted writer transaction is invisible to a second connection and shows after commit; ids grow in commit order when the classifier writes one label per transaction (documented in the docstring and pinned by a test that interleaves two write transactions).
 - [ ] Implement. Commit `Add labels_after to the news store`.
 
-## Task 2.2: Limiter and classifier
+## Task 2.2: Classifier
 
-- [ ] Write failing tests with a stub model: valid JSON gives a label with `impact`, `markets` (`MNQ`, `MGC`, tickers) and the `classifier` and `classifier_version` (prompt hash); output that does not match the schema is retried once, then written as `unlabelled` with the error; a second call after a prompt change writes a new version and keeps the old label; the limiter paces at 25 requests a minute and its constant equals `daemons.news_watcher.MATERIALITY_RPM`; a missing `GROQ_API_KEY` raises naming it and is not swallowed.
-- [ ] Implement `news/classifier.py` on `agent.groq_template.GroqModel` (as `Materiality_Classifier` is) with a new prompt and schema, and `news/limiter.py`. Commit `Add the Groq impact classifier for news items`.
+- [ ] Write failing tests with a stub transport (no network): valid JSON gives a label with `impact`, `markets` (`MNQ`, `MGC`, tickers) and the `classifier` and `classifier_version` (prompt hash); output that does not match the schema is retried once, then written as `unlabelled` with the error; an HTTP error is retried once, then `unlabelled`; a prompt change writes a new version and keeps the old label; the limiter paces at 25 requests a minute and its constant equals `daemons.news_watcher.MATERIALITY_RPM`; the key goes in an `Authorization` header and never in an error or log; a missing `GROQ_API_KEY` raises naming it and is not swallowed; the module imports nothing from `agent/`.
+- [ ] Implement `news/classifier.py`: a thin `httpx` call to Groq's chat endpoint in JSON mode, a sliding-window limiter, and a prompt modelled on `Materiality_Classifier`'s that also returns `markets`. Commit `Add the Groq impact classifier for news items`.
 
 ## Task 2.3: Classifier loop in the recorder
 
 - [ ] Write failing tests: every item with no label is labelled once, oldest first; one label per transaction; the loop survives a classifier failure (the label is `unlabelled`) and a store failure stops the process like any worker.
-- [ ] Implement as one more thread in `news.recorder`. Commit `Label new news items in the recorder`.
+- [ ] Add `GROQ_API_KEY` to `news-recorder` in compose (and to the key tests). Implement as one more thread in `news.recorder`. Commit `Label new news items in the recorder`.
 
-## Task 2.4: Image and compose for the classifier
+## Task 2.4: (no image change)
 
-- [ ] Check `uv lock` with `openai` and `ollama` added to the `server` group. If the lock changes only those two entries, keep it and copy `agent/groq_template.py` and `agent/Materiality_Classifier.py`. If not, stop and report.
-- [ ] Add `GROQ_API_KEY` to `news-recorder` in compose. Update the tests that pin the Dockerfile and the server group. Commit.
+The classifier needs no new package, so the Dockerfile and the `server` group stay as they are.
 
 ## Task 2.5: News API
 
 **Files:** `news/api.py`, `testing/test_news_api.py`.
 
-- [ ] Write failing tests with Starlette's `TestClient`: 401 without or with a wrong token on `/news`, `/news/labels`, `/news/coverage`; `/health` needs no token; `NEMO_NEWS_TOKEN` shorter than 24 characters or unset refuses to start; `/news` without `known_at` or `require` is 400; naive or bad timestamps are 400; `known_at` later than Nemo's now is 400; an unknown or empty `require` is 400; a required source with a gap is 409 with its name and span; an optional source with a gap answers 200 and is reported; every response carries `known_at` (Nemo's clock, injectable in tests) and `/news` echoes `as_of`; `/news/labels` returns only labels after `after`, ordered; `/health` is 200 only when every source had a successful poll in its last 3 intervals and 503 naming the source otherwise; the app opens `news.db` read-only (a write attempt through the app's connection fails).
+- [ ] Write failing tests with Starlette's `TestClient`: 401 without or with a wrong token on `/news`, `/news/labels`, `/news/coverage`; `/health` needs no token; `NEMO_NEWS_TOKEN` shorter than 24 characters or unset refuses to start; `/news` without `known_at` or `require` is 400; naive or bad timestamps are 400; `known_at` later than Nemo's now is 400; an unknown or empty `require` is 400; a required source with a gap is 409 with its name and span; an optional source with a gap answers 200 and is reported; every response carries `known_at` (Nemo's clock, injectable in tests) and `/news` echoes `as_of`; `/news/labels` returns only labels after `after`, ordered, with the 409 span running from the oldest returned item's `recorded_at` to now (a zero-length span at now when none is returned); `/health` is 200 only when every source had a successful poll in its last 3 intervals and 503 naming the source otherwise; the app opens `news.db` read-only (a write attempt through the app's connection fails).
 - [ ] Implement with `tools.mcp_http.BearerAuthMiddleware` (exempt `/health`). Commit `Add the news API`.
 
-## Task 2.6: Compose, docs and backup
+## Task 2.6: Compose and docs
 
-- [ ] Write failing tests: `research.backup_job` copies `news.db` beside `pit.db` with the same empty-file refusal and 14-file window per store; a missing `news.db` is named; compose has `news-api` on `${NEMO_BIND_ADDR}:8817`, read-only volume, `NEMO_NEWS_TOKEN`, healthcheck on `/health`; `NEMO_NEWS_TOKEN` is in `.env.example` and named in `deploy/README.md`.
+- [ ] Write failing tests: compose has `news-api` on `${NEMO_BIND_ADDR}:8817`, read-only volume, `NEMO_NEWS_TOKEN`, healthcheck on `/health`; `NEMO_NEWS_TOKEN` is in `.env.example` and named in `deploy/README.md`.
 - [ ] Implement. Update `README.md` and `deploy/README.md`. Run the offline suite and `ruff check .`. Commit.
 - [ ] Mutation check: drop the `require` filter on 409, the `live_only` default, the token check, the `known_at <= now` check; each must fail a named test.
 - [ ] Push, open the PR with base `news-recorder`.
