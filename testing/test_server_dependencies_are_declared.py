@@ -31,6 +31,9 @@ MODULE_TO_DISTRIBUTION = {
     "lxml": "lxml", "mcp": "mcp", "numpy": "numpy", "pandas": "pandas",
     "pdfplumber": "pdfplumber", "requests": "requests",
     "trafilatura": "trafilatura", "yfinance": "yfinance",
+    # Not in the server group by name, and in the image through `mcp`, which
+    # requires both. news/api.py serves with them directly.
+    "starlette": "mcp", "uvicorn": "mcp",
 }
 
 # The packages the image copies in. Kept in step with the Dockerfile's COPY.

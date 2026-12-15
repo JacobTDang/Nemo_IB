@@ -602,8 +602,8 @@ first good poll after that posts one more card. A poll that cannot read part of
 a response still keeps the entries that it could read, and the poll counts as
 failed.
 
-The recorder refuses to start when `SEC_EMAIL`, `FINNHUB_API_KEY` or
-`NEMO_DISCORD_OPS_WEBHOOK_URL` is empty. A worker that dies of any other error
+The recorder refuses to start when `SEC_EMAIL`, `FINNHUB_API_KEY`,
+`GROQ_API_KEY` or `NEMO_DISCORD_OPS_WEBHOOK_URL` is empty. A worker that dies of any other error
 stops the container, and `restart: unless-stopped` starts it again.
 
 ```bash
@@ -611,6 +611,22 @@ cd deploy
 docker compose --env-file ../.env up -d news-recorder
 docker compose --env-file ../.env logs --tail 50 news-recorder
 ```
+
+```
+news_label  one row per label: an impact (high, medium, low or unlabelled), the
+            markets it can move, the classifier and its version, when it was
+            made, whether it is live, and the error when the label failed
+```
+
+The recorder also labels every new headline through Groq. It reads the headline
+and returns an impact and the markets that the headline can move. A failed label
+is `unlabelled`. It is never `low`.
+
+`news-api` serves the record on port 8817 with its own token, `NEMO_NEWS_TOKEN`.
+It is read-only. Every answer carries `known_at`, Nemo's own clock. A request
+names the sources it cannot do without. When one of them has a gap in the span,
+the answer is a 409 with the gap. It is never an empty list.
+[`deploy/README.md`](deploy/README.md) lists the endpoints.
 
 The recorder cannot fetch a past hour. The record starts on the day that the
 recorder starts. `research-backup` copies `news.db` every night, with `pit.db`.
