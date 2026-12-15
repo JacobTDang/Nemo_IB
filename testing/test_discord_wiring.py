@@ -192,14 +192,23 @@ def _quiver(monkeypatch, tmp_path, ok=True):
     return quiver_record.main([])
 
 
-def _backup(monkeypatch, tmp_path, ok=True):
+def _stores_to_back_up(monkeypatch, tmp_path):
+    """Both stores, each a real non-empty SQLite file, as the job now insists."""
     from research import backup_job
 
-    source = tmp_path / "pit.db"
-    sqlite3.connect(source).close()
-    monkeypatch.setattr(backup_job, "SOURCE", source)
+    for name, attribute in (("pit.db", "SOURCE"), ("news.db", "NEWS_SOURCE")):
+        source = tmp_path / name
+        conn = sqlite3.connect(source)
+        conn.execute("CREATE TABLE t (x)")
+        conn.commit()
+        conn.close()
+        monkeypatch.setattr(backup_job, attribute, source)
     monkeypatch.setattr(backup_job, "BACKUPS", tmp_path / "backups")
-    return backup_job.main()
+    return backup_job
+
+
+def _backup(monkeypatch, tmp_path, ok=True):
+    return _stores_to_back_up(monkeypatch, tmp_path).main()
 
 
 def _status(monkeypatch, tmp_path, ok=True):
@@ -335,8 +344,8 @@ def test_a_failed_backup_posts_the_missing_source(store, monkeypatch, tmp_path,
 
     recorder = Recorder()
     monkeypatch.setattr(post, "_http_send", recorder)
+    _stores_to_back_up(monkeypatch, tmp_path)
     monkeypatch.setattr(backup_job, "SOURCE", tmp_path / "missing.db")
-    monkeypatch.setattr(backup_job, "BACKUPS", tmp_path / "backups")
     assert backup_job.main() == 1
     assert "missing.db is not there" in recorder.texts("ops")
 
@@ -352,14 +361,12 @@ def test_the_backup_is_named_for_the_utc_date(store, monkeypatch, tmp_path):
             assert tz is datetime.timezone.utc, "the backup date must be UTC"
             return cls(2026, 11, 7, 23, 30, tzinfo=tz)
 
-    source = tmp_path / "pit.db"
-    sqlite3.connect(source).close()
-    monkeypatch.setattr(backup_job, "SOURCE", source)
-    monkeypatch.setattr(backup_job, "BACKUPS", tmp_path / "backups")
+    _stores_to_back_up(monkeypatch, tmp_path)
     monkeypatch.setattr(backup_job.datetime, "datetime", Clock)
     monkeypatch.setattr(post, "_http_send", Recorder())
     backup_job.main()
-    assert [p.name for p in (tmp_path / "backups").iterdir()] == ["pit-2026-11-07.db"]
+    assert sorted(p.name for p in (tmp_path / "backups").iterdir()) == [
+        "news-2026-11-07.db", "pit-2026-11-07.db"]
 
 
 def test_a_crash_in_the_copy_job_logs_its_traceback_before_the_json_line(
