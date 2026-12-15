@@ -23,7 +23,7 @@
 
 1. A span `[from, to]` is covered for a source when no gap between its consecutive successful polls is longer than 2 x that source's interval. The polls considered run from the last success at or before `from`, through every success in the span, to the first success after `to` (or to now when there is none yet), all as of `known_at`. `/news` and `/news/labels` take a required `require` parameter (comma list of sources). Only a required source can cause 409. The response reports coverage for every source.
 2. Every `/news` and `/news/labels` response carries a top-level `known_at`: Nemo's UTC clock when the query ran. For `/news` the caller's `known_at` stays required, must be `<=` Nemo's now, and is echoed as `as_of`.
-3. `GET /news/labels?after=<label_id>&min_impact=&markets=&require=` returns `{known_at, labels: [{label_id, item, label}]}` ordered by `label_id`, committed rows only. The classifier is the only label writer and writes one label per transaction, so ids grow in commit order. Documented and tested.
+3. `GET /news/labels?after=&since=&require=&min_impact=&markets=` returns `{known_at, labels: [{label_id, item, label}], coverage, last_item_recorded_at, last_labelled_at}` ordered by `label_id`, committed rows only. `since` is the caller's previous `known_at`: coverage of the required sources is checked from `since` to now, and a required gap is 409. `last_item_recorded_at` and `last_labelled_at` are the newest `recorded_at` over ALL items and the newest `labelled_at` over ALL labels (not the filtered ones, and `null` when there are none), so a stuck classifier shows. The classifier is the only label writer and writes one label per transaction, so ids grow in commit order. Documented and tested.
 4. `news_label.live` is true when `labelled_at - recorded_at <= 10 min`. `/news` takes optional `classifier_version` and `live_only`. A re-label of old items by a newer classifier is `live = false` and is excluded from reads unless the caller asks for it.
 
 Choices where the review text leaves room (reported in the PR):
@@ -146,10 +146,10 @@ Choices where the review text leaves room (reported in the PR):
 
 Branch `news-api` from `news-recorder` in `.claude/worktrees/news-api`.
 
-## Task 2.1: `labels_after`
+## Task 2.1: `labels_after` and liveness
 
-- [ ] Write failing tests: returns labels with `id > after` ordered by id, each with its item; filters `min_impact`, `markets`, `classifier_version`, `live_only` (default true); a label inside an uncommitted writer transaction is invisible to a second connection and shows after commit; ids grow in commit order when the classifier writes one label per transaction (documented in the docstring and pinned by a test that interleaves two write transactions).
-- [ ] Implement. Commit `Add labels_after to the news store`.
+- [ ] Write failing tests: `labels_after(label_id, require, since, ...)` returns labels with `id > label_id` ordered by id, each with its item; filters `min_impact`, `markets`, `classifier_version`, `live_only` (default true); `since` to now is checked for the required sources and a gap raises `NoRecord` (a gap before `since` does not); a label inside an uncommitted writer transaction is invisible to a second connection and shows after commit; ids grow in commit order when the classifier writes one label per transaction (documented in the docstring and pinned by a test that interleaves two write transactions). `liveness()` returns the newest `recorded_at` over all items and the newest `labelled_at` over all labels, `None` when there are none, and ignores every filter.
+- [ ] Implement. Commit `Add labels_after and liveness to the news store`.
 
 ## Task 2.2: Classifier
 
@@ -169,7 +169,7 @@ The classifier needs no new package, so the Dockerfile and the `server` group st
 
 **Files:** `news/api.py`, `testing/test_news_api.py`.
 
-- [ ] Write failing tests with Starlette's `TestClient`: 401 without or with a wrong token on `/news`, `/news/labels`, `/news/coverage`; `/health` needs no token; `NEMO_NEWS_TOKEN` shorter than 24 characters or unset refuses to start; `/news` without `known_at` or `require` is 400; naive or bad timestamps are 400; `known_at` later than Nemo's now is 400; an unknown or empty `require` is 400; a required source with a gap is 409 with its name and span; an optional source with a gap answers 200 and is reported; every response carries `known_at` (Nemo's clock, injectable in tests) and `/news` echoes `as_of`; `/news/labels` returns only labels after `after`, ordered, with the 409 span running from the oldest returned item's `recorded_at` to now (a zero-length span at now when none is returned); `/health` is 200 only when every source had a successful poll in its last 3 intervals and 503 naming the source otherwise; the app opens `news.db` read-only (a write attempt through the app's connection fails).
+- [ ] Write failing tests with Starlette's `TestClient`: 401 without or with a wrong token on `/news`, `/news/labels`, `/news/coverage`; `/health` needs no token; `NEMO_NEWS_TOKEN` shorter than 24 characters or unset refuses to start; `/news` without `known_at` or `require` is 400; naive or bad timestamps are 400; `known_at` later than Nemo's now is 400; an unknown or empty `require` is 400; a required source with a gap is 409 with its name and span; an optional source with a gap answers 200 and is reported; every response carries `known_at` (Nemo's clock, injectable in tests) and `/news` echoes `as_of`; `/news/labels` returns only labels after `after`, ordered, with coverage and the 409 span running from `since` to now; `since` is required and not later than Nemo's now; `last_item_recorded_at` and `last_labelled_at` cover all items and labels, not the filtered ones; `/health` is 200 only when every source had a successful poll in its last 3 intervals and 503 naming the source otherwise; the app opens `news.db` read-only (a write attempt through the app's connection fails).
 - [ ] Implement with `tools.mcp_http.BearerAuthMiddleware` (exempt `/health`). Commit `Add the news API`.
 
 ## Task 2.6: Compose and docs
