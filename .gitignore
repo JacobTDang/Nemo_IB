@@ -52,3 +52,7 @@ brag-output*/
 # linkC, a local multi-agent tool, writes its inbox and handoff notes here
 # and has staged them on its own before. They are session chatter, not code.
 .linkc/
+
+# oh-my-claudecode keeps per-session HUD and throttle state here. It is
+# machine-local and changes on every tool call, so it is never committed.
+.omc/
