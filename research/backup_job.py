@@ -7,7 +7,9 @@ A source is checked before anything is written. It must exist, be a non-empty
 SQLite file, and pass `PRAGMA quick_check`. A mistyped volume gives a missing or
 empty path, and a damaged file can still open: a backup that replaces yesterday's
 good copy with either is worse than no backup. A refused store writes no copy and
-prunes nothing; the other store is still copied, and the job exits 1.
+prunes nothing. Any other failure of one store (a full disk, an I/O error) is
+recorded the same way. Each store is handled on its own: the other is still
+copied, and the job exits 1 at the end.
 """
 from __future__ import annotations
 
@@ -87,9 +89,11 @@ def main() -> int:
     for prefix, source in (("pit", SOURCE), ("news", NEWS_SOURCE)):
         try:
             dest, gone = backup_store(prefix, source, today)
-        except Refused as exc:
-            print(str(exc), file=sys.stderr)
-            errors.append(str(exc))
+        except (Refused, OSError, sqlite3.Error) as exc:
+            message = (str(exc) if isinstance(exc, Refused)
+                       else f"{prefix}: {type(exc).__name__}: {exc}")
+            print(message, file=sys.stderr)
+            errors.append(message)
             continue
         written += dest.stat().st_size
         removed += gone
