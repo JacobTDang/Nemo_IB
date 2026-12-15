@@ -513,13 +513,10 @@ class NewsStore:
     def unlabelled(self, limit: int = 1, *, after_id: int = 0) -> List[Dict[str, Any]]:
         """Items past `after_id` that have no label of any kind, oldest first.
 
-        Oldest first, so the item that has waited longest is labelled next and
-        none starves behind a burst (a GDELT poll can bring hundreds). The
-        classifier labels in id order and keeps the id of the last item it
-        finished as `after_id`: every item up to it has a label, so a call looks
-        only at what came after. The walk is a range search on the primary key
-        and each item is one probe of the label index. It does not read the
-        whole table on each call.
+        Oldest first, by id. `LabelQueue` calls this with the highest id it has
+        already loaded as `after_id`, so a call looks only at what is new. The
+        walk is a range search on the primary key and each item is one probe of
+        the label index. It does not read the whole table on each call.
 
         An item labelled `unlabelled` has a label and is not returned: that
         label was written after two replies that did not parse.

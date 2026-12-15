@@ -17,12 +17,13 @@ import sys
 import threading
 import time
 import traceback
+from collections import deque
 from datetime import datetime, timedelta
-from typing import Any, Callable, List, Optional, Sequence
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 from news.classifier import GroqClassifier, ProviderError, label_item
 from news.sources import PartialFetch, Source, SourceError, all_sources
-from news.store import NewsStore, _as_datetime, utc_now
+from news.store import LIVE_WINDOW, NewsStore, _as_datetime, iso_utc, utc_now
 from research import discord_post
 
 JOB = "news-recorder"
@@ -32,6 +33,8 @@ CLASSIFIER_IDLE_S = 5.0
 # to 5 minutes, and starts over at 5 seconds once a label is written.
 BACKOFF_START_S = 5.0
 BACKOFF_MAX_S = 300.0
+# One label in this many comes from the backlog while fresh items keep arriving.
+BACKLOG_EVERY = 4
 
 
 def _warn(message: str) -> None:
@@ -135,68 +138,144 @@ def run_source(store: NewsStore, source: Source, post: Callable[[dict], None],
 
 
 class ClassifierWatch:
-    """One #ops card when the classifier's service refuses it, one when it works again.
+    """One #ops card on the third refusal in a row, one when it works again.
 
-    The first refusal posts at once, not after three: a bad key or a spent quota
-    does not clear by itself. A card that cannot be posted is retried at the
-    next refusal or the next label, so a Discord outage delays a card and never
-    drops it.
+    One or two refusals are a blip and post nothing. The recovery card goes out
+    only if the red card did: a green card for an outage nobody was told about
+    says nothing. A card that cannot be posted is retried at the next refusal,
+    so a Discord outage delays a card and never drops it.
     """
 
-    def __init__(self, post: Callable[[dict], None]):
+    def __init__(self, post: Callable[[dict], None], *, after: int = DOWN_AFTER):
         self._post = post
+        self._after = after
+        self.failures = 0
         self.down = False
 
     def failed(self, error: str) -> None:
-        if self.down:
+        self.failures += 1
+        if self.failures < self._after or self.down:
             return
         self.down = _send_card(self._post, discord_post.ops_message(
-            JOB, "the classifier cannot label: no label is written and the "
-                 "items stay queued", ok=False,
-            error=discord_post.redact(error)), "classifier")
+            JOB, f"the classifier cannot label ({self.failures} refusals in a "
+                 "row): no label is written and the items stay queued",
+            ok=False, error=discord_post.redact(error)), "classifier")
 
     def recovered(self) -> None:
+        self.failures = 0
         if self.down and _send_card(self._post, discord_post.ops_message(
                 JOB, "the classifier is labelling again", ok=True), "classifier"):
             self.down = False
+
+
+class LabelQueue:
+    """The items still to label, in the order the classifier takes them.
+
+    A label made more than ten minutes after its item was recorded is not live,
+    and the API hides it from a reader unless it asks. So the order is by
+    whether an item can still be live:
+
+    - Items recorded inside the live window go first, newest first. A Fed
+      headline that lands behind a GDELT burst of hundreds is labelled next, and
+      is live, instead of waiting out the burst and missing the window.
+    - The backlog, items older than the window, goes oldest first, behind them.
+    - After `backlog_every` labels from the window, the next label goes to the
+      backlog if it has anything. Fresh items may keep arriving for ever, and
+      the backlog must still move.
+
+    The items are held in memory, in id order, which is the order they were
+    recorded in. They are read once, past the highest id already loaded, so an
+    iteration reads only what is new. At the first iteration that is every item
+    with no label. This is safe because the classifier thread is the only writer
+    of `news_label`: an item it has not labelled is one nobody has.
+    """
+
+    def __init__(self, store: NewsStore, *, window: timedelta = LIVE_WINDOW,
+                 backlog_every: int = BACKLOG_EVERY, chunk: int = 500):
+        self._store = store
+        self._window = window
+        self._every = backlog_every
+        self._chunk = chunk
+        self._items: Deque[Dict[str, Any]] = deque()
+        self._loaded = 0
+        self._fresh_run = 0
+        self._picked: Optional[Tuple[Dict[str, Any], bool]] = None
+
+    def refill(self) -> None:
+        """Load the items recorded since the last call."""
+        while True:
+            rows = self._store.unlabelled(self._chunk, after_id=self._loaded)
+            if rows:
+                self._items.extend(rows)
+                self._loaded = rows[-1]["id"]
+            if len(rows) < self._chunk:
+                return
+
+    def pick(self, now: datetime) -> Optional[Dict[str, Any]]:
+        """The item to label next at `now`, or None. `done` takes it off."""
+        if not self._items:
+            return None
+        cutoff = iso_utc(now - self._window)
+        oldest, newest = self._items[0], self._items[-1]
+        backlog = oldest["recorded_at"] < cutoff
+        fresh = newest["recorded_at"] >= cutoff
+        from_backlog = backlog and (not fresh or self._fresh_run >= self._every)
+        item = oldest if from_backlog else newest
+        self._picked = (item, from_backlog)
+        return item
+
+    def done(self, item: Dict[str, Any]) -> None:
+        """`item`, the last one picked, has a label. Drop it."""
+        if self._picked is None or self._picked[0] is not item:
+            raise ValueError("done() takes the item that pick() returned last")
+        _, from_backlog = self._picked
+        if from_backlog:
+            self._items.popleft()
+            self._fresh_run = 0
+        else:
+            self._items.pop()
+            self._fresh_run += 1
+        self._picked = None
 
 
 def run_classifier(store: NewsStore, classifier: Any, stop: Any,
                    post: Callable[[dict], None], *,
                    now: Callable[[], datetime] = utc_now,
                    idle_s: float = CLASSIFIER_IDLE_S) -> None:
-    """Label every item that has no label, oldest first, one label per transaction.
+    """Label every item that has no label, one label per transaction.
 
-    Oldest first, so no item starves behind a burst. `after_id` is the last item
-    finished; every item up to it has a label, so each query starts there.
+    `LabelQueue` sets the order: items still inside the live window first,
+    newest first, then the backlog oldest first, with one backlog label in every
+    five so it never starves.
 
     A `ProviderError` (a refused key, a quota, an outage) writes nothing. The
     item stays queued and is tried again after a wait that doubles to five
-    minutes, and `post` gets one card when this starts and one when it ends.
+    minutes. After three refusals in a row `post` gets one card, and it gets one
+    more when a label is written after that. A fresh item that arrives during
+    the wait is tried first.
 
     This thread is the only writer of `news_label`, which is what makes label ids
     grow in commit order.
     """
     watch = ClassifierWatch(post)
-    after_id = 0
-    failures = 0
+    queue = LabelQueue(store)
     while not stop.is_set():
-        pending = store.unlabelled(1, after_id=after_id)
-        if not pending:
+        queue.refill()
+        item = queue.pick(now())
+        if item is None:
             stop.wait(idle_s)
             continue
         try:
-            label_item(store, classifier, pending[0], now=now)
+            label_item(store, classifier, item, now=now)
         except ProviderError as exc:
-            failures += 1
-            delay = min(BACKOFF_MAX_S, BACKOFF_START_S * 2 ** min(failures - 1, 16))
-            _warn(f"classifier: {exc}; no label written, trying again in {delay:g} s")
             watch.failed(str(exc))
+            delay = min(BACKOFF_MAX_S,
+                        BACKOFF_START_S * 2 ** min(watch.failures - 1, 16))
+            _warn(f"classifier: {exc}; no label written, trying again in {delay:g} s")
             stop.wait(delay)
             continue
-        failures = 0
         watch.recovered()
-        after_id = pending[0]["id"]
+        queue.done(item)
 
 
 def run(store: NewsStore, sources: Sequence[Source], post: Callable[[dict], None], *,
