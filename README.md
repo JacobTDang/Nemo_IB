@@ -577,6 +577,9 @@ feed that does not answer is not a source.
 news_item   one row per headline: the source, the headline, the link, the time
             that the source published it (when it gives one), and the time
             that the recorder recorded it
+news_label  one row per label: an impact (high, medium, low or unlabelled), the
+            markets it can move, the classifier and its version, when it was
+            made, whether it is live, and the error when the label failed
 run_log     one row per poll, with the error text when the poll failed
 ```
 
@@ -603,19 +606,14 @@ a response still keeps the entries that it could read, and the poll counts as
 failed.
 
 The recorder refuses to start when `SEC_EMAIL`, `FINNHUB_API_KEY`,
-`GROQ_API_KEY` or `NEMO_DISCORD_OPS_WEBHOOK_URL` is empty. A worker that dies of any other error
-stops the container, and `restart: unless-stopped` starts it again.
+`GROQ_API_KEY` or `NEMO_DISCORD_OPS_WEBHOOK_URL` is empty. A worker that dies of
+any other error stops the container, and `restart: unless-stopped` starts it
+again.
 
 ```bash
 cd deploy
 docker compose --env-file ../.env up -d news-recorder
 docker compose --env-file ../.env logs --tail 50 news-recorder
-```
-
-```
-news_label  one row per label: an impact (high, medium, low or unlabelled), the
-            markets it can move, the classifier and its version, when it was
-            made, whether it is live, and the error when the label failed
 ```
 
 The recorder also labels every new headline through Groq. It reads the headline
