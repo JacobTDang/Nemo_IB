@@ -218,10 +218,11 @@ def create_app(store: NewsStore, *, token: Optional[str],
             return refuse(exc, now)
         try:
             found = store.labels_after(int(given["after"]), require, since=since,
-                                       now=now, limit=limit + 1, **filters)
+                                       now=now, limit=limit, **filters)
         except NoRecord as exc:
             return no_record(exc, since, now, now, now)
-        return reply({"labels": found[:limit], "more": len(found) > limit,
+        return reply({"labels": found.labels, "more": found.more,
+                      "next_after": found.next_after,
                       **store.liveness(now),
                       "coverage": coverage_of_all(since, now, now)}, 200, now)
 
@@ -242,8 +243,11 @@ def create_app(store: NewsStore, *, token: Optional[str],
         try:
             polled = store.poll_health(intervals, now, within=HEALTH_INTERVALS)
         except sqlite3.Error as exc:
-            return reply({"status": "unreadable",
-                          "detail": f"{type(exc).__name__}: {exc}"}, 503, now)
+            # The body goes to whoever asks and /health needs no token. The
+            # cause, which can hold a path, goes to the log only.
+            print(f"news-api: /health: the store is unreadable: "
+                  f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            return reply({"status": "unreadable"}, 503, now)
         stale = [{"source": name, "interval_s": info["interval_s"],
                   "last_success": info["last_success"]}
                  for name, info in polled.items() if info["stale"]]

@@ -345,6 +345,36 @@ def test_labels_come_back_in_id_order_after_the_cursor(client, writer):
     assert [x["label_id"] for x in feed(client, after=ids[1]).json()["labels"]] == [ids[2]]
 
 
+def test_next_after_is_the_highest_label_id_scanned_and_is_in_every_answer(client, writer):
+    ids = [add(writer, n, minute=n) for n in (1, 2, 3)]
+    assert feed(client).json()["next_after"] == ids[-1]
+    assert feed(client, after=ids[-1]).json()["next_after"] == ids[-1], \
+        "nothing new: the cursor stays where it was"
+
+
+def test_next_after_moves_past_labels_the_filter_drops(client, writer):
+    ids = [add(writer, n, minute=n, impact="low") for n in (1, 2, 3)]
+    body = feed(client, min_impact="high").json()
+    assert body["labels"] == [] and body["next_after"] == ids[-1]
+
+
+def test_next_after_is_the_last_label_of_a_page_that_says_more(client, writer):
+    ids = [add(writer, n, minute=n) for n in range(1, 6)]
+    first = feed(client, limit=2).json()
+    assert first["more"] is True and first["next_after"] == ids[1]
+    second = feed(client, after=first["next_after"], limit=2).json()
+    assert [x["label_id"] for x in second["labels"]] == ids[2:4]
+
+
+def test_a_409_has_no_cursor_to_advance(writer):
+    poll_all(writer, skip=("edgar_8k",))
+    add(writer, 1, minute=1)
+    app = api.create_app(NewsStore(writer.path, readonly=True), token=TOKEN,
+                         clock=lambda: NOW)
+    got = feed(TestClient(app), require="edgar_8k")
+    assert got.status_code == 409 and "next_after" not in got.json()
+
+
 def test_paging_with_limit_and_more(client, writer):
     ids = [add(writer, n, minute=n) for n in range(1, 6)]
     first = feed(client, limit=2).json()
@@ -472,6 +502,28 @@ def test_the_health_window_is_exactly_three_intervals(writer, last_minute, statu
     app = api.create_app(NewsStore(writer.path, readonly=True), token=TOKEN,
                          clock=lambda: NOW)
     assert TestClient(app).get("/health").status_code == status
+
+
+def test_an_unreadable_store_answers_a_fixed_string_and_prints_the_cause(
+        writer, monkeypatch, capsys):
+    """The body leaves the box. A path or an exception's text in it tells a
+    caller about the host; the log keeps them for the operator."""
+    poll_all(writer)
+
+    def broken(self, *args, **kwargs):
+        raise sqlite3.OperationalError(
+            "unable to open database file: /srv/nemo/secret-path/news.db")
+
+    monkeypatch.setattr(NewsStore, "poll_health", broken)
+    app = api.create_app(NewsStore(writer.path, readonly=True), token=TOKEN,
+                         clock=lambda: NOW)
+    got = TestClient(app).get("/health")
+    assert got.status_code == 503
+    assert got.json() == {"status": "unreadable",
+                          "known_at": "2026-12-15T14:30:00.000000Z"}
+    assert "secret-path" not in got.text and "OperationalError" not in got.text
+    err = capsys.readouterr().err
+    assert "secret-path" in err and "OperationalError" in err
 
 
 # ------------------------------------------------------------------------- main

@@ -54,8 +54,13 @@ def covered(store):
     return store
 
 
-def after(store, cursor=0, *, since=0.0, now=30.0, require=REQUIRE, **kw):
+def page(store, cursor=0, *, since=0.0, now=30.0, require=REQUIRE, **kw):
     return store.labels_after(cursor, require, since=at(since), now=at(now), **kw)
+
+
+def after(store, cursor=0, **kw):
+    """Just the labels of a page."""
+    return page(store, cursor, **kw).labels
 
 
 def test_labels_come_back_after_the_cursor_in_id_order_with_their_items(covered):
@@ -209,3 +214,99 @@ def test_liveness_ignores_what_was_not_known_yet(covered):
     assert covered.liveness(at(10)) == {
         "last_item_recorded_at": "2026-12-15T14:01:00.000000Z",
         "last_labelled_at": "2026-12-15T14:02:00.000000Z"}
+
+
+# ------------------------------------------------------------------ next_after
+
+def test_next_after_is_the_last_label_returned_when_everything_matches(covered):
+    ids = [add(covered, n, minute=n) for n in (1, 2, 3)]
+    got = page(covered)
+    assert got.next_after == ids[-1] and got.more is False
+
+
+def test_next_after_passes_labels_the_filter_dropped(covered):
+    """A poller that filters on impact and gets nothing back must still move on,
+    or it rereads the same non-matching labels for ever."""
+    ids = [add(covered, n, minute=n, impact="low") for n in (1, 2, 3)]
+    got = page(covered, min_impact="high")
+    assert got.labels == []
+    assert got.next_after == ids[-1]
+
+
+def test_next_after_counts_a_dropped_label_after_the_last_match(covered):
+    high = add(covered, 1, minute=1, impact="high")
+    low = add(covered, 2, minute=2, impact="low")
+    got = page(covered, min_impact="high")
+    assert [g["label_id"] for g in got.labels] == [high]
+    assert got.next_after == low
+
+
+def test_next_after_counts_labels_hidden_as_not_live_and_other_versions(covered):
+    add(covered, 1, minute=1, version="v1")
+    covered.record([RawItem(source="finnhub_general", source_id="9",
+                            headline="Old", url="u")], recorded_at=at(2))
+    old_id = covered.items(at(2), at(2), at(3), require={})[0]["id"]
+    late = covered.label(old_id, impact="high", markets=["MNQ"], classifier="groq:m",
+                         classifier_version="v2", labelled_at=at(25))
+    got = page(covered, classifier_version="v2")
+    assert got.labels == [] and got.next_after == late, \
+        "a v2 label that is not live, and a v1 label, are both scanned"
+
+
+def test_next_after_is_the_cursor_when_nothing_new_was_scanned(covered):
+    ids = [add(covered, n, minute=n) for n in (1, 2)]
+    got = page(covered, ids[-1])
+    assert got.labels == [] and got.next_after == ids[-1] and got.more is False
+
+
+def test_next_after_stops_before_a_label_that_is_not_yet_knowable(covered):
+    """The cursor must not jump a label the reader has not seen."""
+    first = add(covered, 1, minute=1)
+    add(covered, 2, minute=2, labelled=40)
+    got = page(covered, now=10)
+    assert [g["label_id"] for g in got.labels] == [first] and got.next_after == first
+
+
+def test_next_after_stops_before_a_not_yet_knowable_label_when_the_filter_drops_all(covered):
+    low = add(covered, 1, minute=1, impact="low")
+    add(covered, 2, minute=2, labelled=40)
+    got = page(covered, now=10, min_impact="high")
+    assert got.labels == [] and got.next_after == low
+
+
+def test_a_page_that_hits_the_limit_ends_at_its_last_label_and_says_more(covered):
+    ids = [add(covered, n, minute=n) for n in range(1, 6)]
+    first = page(covered, limit=2)
+    assert [g["label_id"] for g in first.labels] == ids[:2]
+    assert first.next_after == ids[1] and first.more is True
+    last = page(covered, ids[3], limit=2)
+    assert [g["label_id"] for g in last.labels] == ids[4:]
+    assert last.next_after == ids[4] and last.more is False
+
+
+def test_more_is_about_matching_labels_not_about_rows_left(covered):
+    """Two matches, then only labels the filter drops: there is no next page,
+    and the cursor goes past the dropped ones."""
+    high = [add(covered, n, minute=n, impact="high") for n in (1, 2)]
+    low = add(covered, 3, minute=3, impact="low")
+    got = page(covered, min_impact="high", limit=2)
+    assert [g["label_id"] for g in got.labels] == high
+    assert got.more is False and got.next_after == low
+
+
+def test_a_filtered_poller_that_follows_next_after_sees_every_match_once(covered):
+    wanted = []
+    for n in range(1, 13):
+        label_id = add(covered, n, minute=n * 0.5, impact="high" if n % 4 == 0 else "low")
+        if n % 4 == 0:
+            wanted.append(label_id)
+    seen, cursor, calls = [], 0, 0
+    while True:
+        got = page(covered, cursor, min_impact="high", limit=2)
+        calls += 1
+        seen += [g["label_id"] for g in got.labels]
+        if not got.more and got.next_after == cursor:
+            break
+        cursor = got.next_after
+        assert calls < 20, "the cursor stopped moving"
+    assert seen == wanted
