@@ -9,7 +9,7 @@ import pytest
 
 from news import recorder
 from news.sources import HttpStatusError, PartialFetch, Source, SourceError, gdelt
-from news.store import NewsStore, RawItem
+from news.store import NewsStore, RawItem, iso_utc
 from research import discord_post
 
 T0 = datetime(2026, 12, 15, 14, 0, tzinfo=timezone.utc)
@@ -42,6 +42,8 @@ def item(n, source="finnhub_general"):
 class FakeSource:
     """What the recorder needs from a `Source`, and a record of each `since`."""
 
+    retry = False
+
     def __init__(self, name, interval_s, result):
         self.name, self.interval_s, self.result = name, interval_s, result
         self.calls = []
@@ -51,6 +53,20 @@ class FakeSource:
         if isinstance(self.result, BaseException):
             raise self.result
         return list(self.result)
+
+
+class ScriptedSource(FakeSource):
+    """A source that may be asked again, and answers one scripted result per call."""
+
+    retry = True
+
+    def __init__(self, *results, name="rss:fed-press"):
+        super().__init__(name, 60, None)
+        self.results = list(results)
+
+    def fetch(self, since):
+        self.result = self.results.pop(0)
+        return super().fetch(since)
 
 
 def source_returning(result, *, name="finnhub_general", interval=60):
@@ -167,6 +183,117 @@ def test_a_failure_does_not_move_since(store):
     recorder.poll_once(store, bad, now=clock)
     recorder.poll_once(store, bad, now=clock)
     assert bad.calls == [datetime.fromisoformat(start)] * 2
+
+
+# ---------------------------------------------------------------- the retry
+
+NOT_FOUND = HttpStatusError(404, "www.federalreserve.gov/feeds/press_all.xml: HTTP 404")
+
+
+def poll(store, src, *, clock=None):
+    waits = []
+    error = recorder.poll_once(store, src, now=clock or Clock(), wait=waits.append)
+    return error, waits
+
+
+@pytest.mark.parametrize("failure", [
+    NOT_FOUND,
+    HttpStatusError(503, "e.com/feed: HTTP 503"),
+    SourceError("finnhub.io/api/v1/news: ReadTimeout"),
+])
+def test_a_failed_read_is_asked_again_once_after_a_short_wait(store, capsys, failure):
+    src = ScriptedSource(failure, [item(1, "rss:fed-press")])
+    error, waits = poll(store, src)
+    assert error is None
+    assert waits == [recorder.RETRY_WAIT_S] and len(src.calls) == 2
+    last = store.last_success("rss:fed-press")
+    assert last["items"] == 1 and last["error"] is None
+    err = capsys.readouterr().err
+    assert "rss:fed-press" in err and str(failure) in err, "the first failure is printed"
+
+
+def test_a_retry_that_fails_too_is_one_failed_poll(store):
+    src = ScriptedSource(NOT_FOUND, SourceError("e.com/feed: ConnectError"))
+    error, _ = poll(store, src)
+    assert "ConnectError" in error
+    assert len(src.calls) == 2, "asked again once, not until it works"
+    assert store.last_success("rss:fed-press") is None
+    assert store.trailing_failures("rss:fed-press") == 1
+
+
+def test_a_retried_poll_starts_at_its_first_request(store):
+    """`since` of the next poll is this start, so nothing published in the wait is skipped."""
+    poll(store, ScriptedSource(NOT_FOUND, []))
+    assert store.last_success("rss:fed-press")["started_at"] == iso_utc(T0 + timedelta(seconds=1))
+
+
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_a_refusal_is_not_asked_again(store, status):
+    src = ScriptedSource(HttpStatusError(status, f"e.com/feed: HTTP {status}"))
+    error, waits = poll(store, src)
+    assert f"HTTP {status}" in error and waits == [] and len(src.calls) == 1
+
+
+@pytest.mark.parametrize("failure", [PartialFetch([], "1 of 2 entries are malformed"),
+                                     KeyError("typo")])
+def test_a_response_that_was_read_and_a_bug_are_not_asked_again(store, failure):
+    src = ScriptedSource(failure)
+    error, waits = poll(store, src)
+    assert error is not None and waits == [] and len(src.calls) == 1
+
+
+def test_a_source_without_retry_is_asked_once(store):
+    src = source_returning(NOT_FOUND)
+    error, waits = poll(store, src)
+    assert "HTTP 404" in error and waits == [] and len(src.calls) == 1
+
+
+def run_until_answered(store, src, latencies):
+    """Run the loop on a simulated clock until every scripted answer is used.
+
+    `latencies` holds the seconds each request takes. The coverage is that of
+    the span from the first answer to the last."""
+    sim = {"now": T0}
+    latencies = iter(latencies)
+    fetch = src.fetch
+
+    def slow_fetch(since):
+        sim["now"] += timedelta(seconds=next(latencies))
+        return fetch(since)
+
+    src.fetch = slow_fetch
+
+    class Stop:
+        def is_set(self):
+            return not src.results
+
+        def wait(self, seconds):
+            sim["now"] += timedelta(seconds=seconds)
+            return self.is_set()
+
+    recorder.run_source(store, src, Poster(), Stop(), now=lambda: sim["now"],
+                        monotonic=lambda: (sim["now"] - T0).total_seconds())
+    return store.coverage(src.name, T0 + timedelta(seconds=1), sim["now"], interval_s=60)
+
+
+def test_one_transient_404_leaves_no_gap_in_the_coverage(store):
+    """The feed answered at 18:53:40.635 and 18:55:40.651 on 2026-12-21, with one
+    404 between: 120.015 s apart, over the limit of 120 s by a request's jitter."""
+    src = ScriptedSource([], NOT_FOUND, [], [])
+    cover = run_until_answered(store, src, [0.080, 0.104, 0.094, 0.094])
+    assert cover.covered, cover.gaps
+
+
+def test_a_source_that_stays_down_still_leaves_a_gap(store):
+    src = ScriptedSource([], *[NOT_FOUND] * 4, [], [])
+    cover = run_until_answered(store, src, [0.1] * 7)
+    assert not cover.covered
+
+
+def test_a_stop_during_the_wait_ends_the_poll_without_another_request(store):
+    src = ScriptedSource(NOT_FOUND, [])
+    error = recorder.poll_once(store, src, now=Clock(), wait=lambda seconds: True)
+    assert "HTTP 404" in error and len(src.calls) == 1
 
 
 # ---------------------------------------------------------------- FailureWatch

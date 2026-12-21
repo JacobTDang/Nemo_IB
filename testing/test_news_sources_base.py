@@ -119,3 +119,16 @@ def test_only_gdelt_is_optional():
     """The trading reader requires the other four and never GDELT."""
     assert {s.name for s in all_sources() if s.optional} == {"gdelt"}
     assert optional_names() == frozenset({"gdelt"})
+
+
+# ---------------------------------------------------------------------- retry
+
+def test_a_source_is_asked_once_a_poll_unless_it_says_otherwise():
+    from news.sources import Source
+
+    assert Source("a", 60, lambda since: []).retry is False
+
+
+def test_every_source_but_gdelt_is_asked_again():
+    """GDELT asks for one request in five seconds and has its own backoff."""
+    assert {s.name for s in all_sources() if not s.retry} == {"gdelt"}
