@@ -74,4 +74,4 @@ def check() -> None:
     http.identity()
 
 
-SOURCES = (Source(NAME, INTERVAL_S, fetch, check),)
+SOURCES = (Source(NAME, INTERVAL_S, fetch, check, retry=True),)

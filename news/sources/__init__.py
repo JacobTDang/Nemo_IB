@@ -51,6 +51,10 @@ class Source:
     An `optional` source is one a reader can do without. While only optional
     sources are stale, `/health` and the recorder's `--health` check stay
     healthy and say "degraded". A stale source that is not optional is a fault.
+
+    `retry` lets the recorder ask once more, a few seconds later in the same
+    poll, when a request fails. It is for a `fetch` that is one request and
+    returns what the source shows now, so asking twice is the same as asking late.
     """
 
     name: str
@@ -58,6 +62,7 @@ class Source:
     fetch: Callable[[datetime], List[RawItem]]
     check: Callable[[], None] = lambda: None
     optional: bool = False
+    retry: bool = False
 
 
 def collect(entries: Iterable[Any], parse: Callable[[Any], RawItem], *,

@@ -64,4 +64,4 @@ def check() -> None:
     get_api_key()
 
 
-SOURCES = (Source(NAME, INTERVAL_S, fetch, check),)
+SOURCES = (Source(NAME, INTERVAL_S, fetch, check, retry=True),)

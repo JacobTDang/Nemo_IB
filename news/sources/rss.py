@@ -109,5 +109,5 @@ def fetch(since: datetime, *, feed: Feed,
 
 
 SOURCES = tuple(
-    Source(feed.name, INTERVAL_S, functools.partial(fetch, feed=feed))
+    Source(feed.name, INTERVAL_S, functools.partial(fetch, feed=feed), retry=True)
     for feed in FEEDS)

@@ -1131,6 +1131,14 @@ recorded.
 every minute, and `gdelt` every fifteen minutes. Each poll writes one row to
 `run_log`, whether it worked or not. A failed poll prints its error to the log.
 
+**One retry.** The four sources that are polled every minute are asked once more, 5
+seconds later in the same poll, when a request fails: a time-out, a network
+error, a 404, a 5xx, or a body that is not a feed. The log gets one line that
+ends `asking again in 5 s`. If the second request works, the poll is a good one.
+If it fails too, the poll is a failed one with the second error. A refusal (401,
+403, 429) is not asked again, and neither is `gdelt`. The coverage rule does not
+change: two good polls more than two intervals apart are still a gap.
+
 `gdelt` is the one **optional** source: a reader can do without it (the trading
 reader requires `finnhub_general`, `edgar_8k` and `rss:fed-press`), and GDELT
 can answer HTTP 429 to every request from one address for hours. Each source

@@ -22,12 +22,19 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 from news.classifier import GroqClassifier, ProviderError, classifier_mode, label_item
-from news.sources import PartialFetch, Source, SourceError, all_sources, optional_names
+from news.sources import (HttpStatusError, PartialFetch, Source, SourceError, all_sources,
+                          optional_names)
 from news.store import LIVE_WINDOW, NewsStore, _as_datetime, iso_utc, utc_now
 from research import discord_post
 
 JOB = "news-recorder"
 DOWN_AFTER = 3
+# A feed can answer one request with a 404 or a time-out and the next one well.
+# Without a second request that is two intervals between good polls, which is the
+# limit `NewsStore.coverage` allows, and the milliseconds decide if it is a gap.
+RETRY_WAIT_S = 5.0
+# The server is there and says no. Asking again at once makes it worse.
+REFUSALS = (401, 403, 429)
 CLASSIFIER_IDLE_S = 5.0
 # After a refusal from the classifier's service the wait doubles from 5 seconds
 # to 5 minutes, and starts over at 5 seconds once a label is written.
@@ -52,20 +59,43 @@ def _since(store: NewsStore, source: Source, started: datetime) -> datetime:
     return started - timedelta(seconds=source.interval_s)
 
 
+def _fetch(source: Source, since: datetime, wait: Callable[[float], Any]) -> List[Any]:
+    """Ask `source`, and once more after `RETRY_WAIT_S` if the request fails.
+
+    Only a `retry` source is asked again, and never after a refusal or a
+    `PartialFetch`, whose response was read. The first failure is printed. The
+    second one propagates, and so does the first if `wait` returns true (a stop).
+    """
+    try:
+        return source.fetch(since)
+    except PartialFetch:
+        raise
+    except SourceError as exc:
+        refused = isinstance(exc, HttpStatusError) and exc.status in REFUSALS
+        if not source.retry or refused:
+            raise
+        _warn(f"{source.name}: {exc}; asking again in {RETRY_WAIT_S:g} s")
+        if wait(RETRY_WAIT_S):
+            raise
+    return source.fetch(since)
+
+
 def poll_once(store: NewsStore, source: Source, *,
-              now: Callable[[], datetime] = utc_now) -> Optional[str]:
+              now: Callable[[], datetime] = utc_now,
+              wait: Callable[[float], Any] = time.sleep) -> Optional[str]:
     """Poll `source` once, record what it returned, log the poll.
 
     Returns the error text of a failed poll, or None. A fetch that raises is a
-    failed poll; the items a `PartialFetch` carries are still recorded. A store
-    failure propagates.
+    failed poll; the items a `PartialFetch` carries are still recorded. A poll
+    whose second request works (`_fetch`) is a good poll. A store failure
+    propagates.
     """
     started = now()
     since = _since(store, source, started)
     items: List[Any] = []
     error: Optional[str] = None
     try:
-        items = source.fetch(since)
+        items = _fetch(source, since, wait)
     except PartialFetch as exc:
         items, error = exc.items, f"{type(exc).__name__}: {exc}"
     except SourceError as exc:
@@ -136,7 +166,7 @@ def run_source(store: NewsStore, source: Source, post: Callable[[dict], None],
     watch = watch_from_log(store, source.name, post)
     while not stop.is_set():
         began = monotonic()
-        watch.observe(poll_once(store, source, now=now))
+        watch.observe(poll_once(store, source, now=now, wait=stop.wait))
         stop.wait(max(0.0, source.interval_s - (monotonic() - began)))
 
 
