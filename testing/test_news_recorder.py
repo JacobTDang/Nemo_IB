@@ -473,6 +473,16 @@ def test_a_poll_longer_than_the_interval_does_not_wait_a_negative_time(store):
     assert stop.delays == [0.0]
 
 
+def test_the_loop_waits_five_seconds_on_the_stop_event_before_a_retry(store):
+    """The wait is on `stop`, so a SIGTERM ends it. Five seconds outlasts the
+    second or so that the Fed feed's CDN keeps a 404."""
+    src = ScriptedSource(NOT_FOUND, [])
+    stop = FakeStop(loops=2)
+    recorder.run_source(store, src, Poster(), stop, now=Clock(), monotonic=lambda: 0.0)
+    assert stop.delays == [5.0, 60.0], "the retry's wait, then the interval"
+    assert len(src.calls) == 2
+
+
 def test_a_down_source_posts_its_card_through_the_loop(store):
     src = source_returning(SourceError("HTTP 500"))
     post = Poster()
