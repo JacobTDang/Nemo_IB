@@ -592,9 +592,11 @@ recorder wrote at or before that time. A time that the source published is
 never a filter, because a source can publish an old item late.
 
 A quiet hour and a dead source look the same in a list of headlines. Therefore
-the poll log decides. A source covers a span when no two successful polls in the
-span are more than twice its interval apart. A read that requires a source with
-a gap raises `NoRecord`. It never returns an empty list.
+the poll log decides. A source has a gap when the time without a successful poll
+is longer than two of its intervals plus 30 seconds. The time starts at the end
+of one successful poll and stops at the end of the next one. A source covers a
+span when it has no gap in the span. A read that requires a source with a gap
+raises `NoRecord`. It never returns an empty list.
 
 The container is `healthy` while every required source has a successful poll in
 its last three intervals. `gdelt` is the one optional source. A reader can do

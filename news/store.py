@@ -56,7 +56,8 @@ Stamp = Union[datetime, str, Callable[[], Union[datetime, str]], None]
 class NoRecord(Exception):
     """A required source went too long with no successful poll in the span.
 
-    Too long is more than two of its poll intervals plus `GAP_GRACE_S`.
+    Too long is more than two of its poll intervals plus `GAP_GRACE_S`. A source
+    with no known successful poll at all is refused for a span of any length.
 
     The record cannot tell "no news" from "the recorder was not looking", so it
     refuses. `uncovered` holds one `Coverage` per source that failed.
@@ -70,10 +71,16 @@ class NoRecord(Exception):
         self.end = first.end
         self.gaps = first.gaps
         gaps = ", ".join(f"{a} to {b}" for a, b in first.gaps)
-        names = ", ".join(c.source for c in self.uncovered)
+        never = ", ".join(c.source for c in self.uncovered if c.last_success is None)
+        late = ", ".join(c.source for c in self.uncovered if c.last_success is not None)
+        causes = []
+        if never:
+            causes.append(f"{never} has no successful poll in or before the span")
+        if late:
+            causes.append(f"{late} went longer than two poll intervals plus "
+                          f"{GAP_GRACE_S:g} s with no successful poll in the span")
         super().__init__(
-            f"no record: {names} went longer than two poll intervals plus "
-            f"{GAP_GRACE_S:g} s with no successful poll in the span "
+            f"no record: {'; '.join(causes)} "
             f"{first.start} to {first.end} (gaps for {first.source}: {gaps})")
 
 

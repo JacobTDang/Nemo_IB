@@ -137,7 +137,7 @@ Choices where the review text leaves room (reported in the PR):
 - [ ] Write failing tests: the Dockerfile copies `news/` in both stages (`COPY news/ ./news/`, `COPY --from=base /app/news /app/news`) and imports `news.recorder` at build; compose has `news-recorder` (always on, `restart: unless-stopped`, no `sync` profile, `mem_limit`, `TZ`, volume `research-data`, tmpfs caps) with only keys its code reads; `test_compose_env_minimality` knows `news` as first-party and `news-recorder` posts to #ops; `testing/test_server_dependencies_are_declared.py` scans `news/`.
 - [ ] Edit `Dockerfile`, `deploy/docker-compose.yml`, `.env.example` (`NEMO_NEWS_DB` is set in compose only), `README.md` (a short section; Simplified Technical English), `deploy/README.md` (what it records, the #ops cards, the first query to check it works, the backup note).
 - [ ] Run the whole offline suite and `ruff check .`. Commit `Wire the news recorder into the image, compose and docs`.
-- [ ] Mutation check: remove the 2 x interval rule, the `recorded_at <= known_at` filter, the label `labelled_at <= known_at` filter, the append-only triggers and the 3-in-a-row threshold one at a time; each must fail a named test. Restore each.
+- [ ] Mutation check: remove the 2 x interval + 30 s rule, the `recorded_at <= known_at` filter, the label `labelled_at <= known_at` filter, the append-only triggers and the 3-in-a-row threshold one at a time; each must fail a named test. Restore each.
 - [ ] Push, open the PR against `main`.
 
 ---

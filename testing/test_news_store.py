@@ -574,6 +574,27 @@ def test_a_source_that_was_never_polled_raises_not_an_empty_list(store):
         store.items(at(0), at(9), at(9), require={"rss:federal_reserve": INTERVAL})
 
 
+@pytest.mark.parametrize("failed_polls", [[], [0, 1]], ids=["never-polled", "only-failed-polls"])
+def test_a_source_with_no_good_poll_is_refused_in_those_words(store, failed_polls):
+    """A span of 60 s is inside the limit, so the message must not say it was passed."""
+    polls(store, "gdelt", failed_polls, error="HTTP 500")
+    with pytest.raises(NoRecord) as raised:
+        store.items(at(0), at(1), at(1), require={"gdelt": INTERVAL})
+    assert str(raised.value) == (
+        "no record: gdelt has no successful poll in or before the span "
+        "2026-12-15T14:00:00.000000Z to 2026-12-15T14:01:00.000000Z (gaps for gdelt: "
+        "2026-12-15T14:00:00.000000Z to 2026-12-15T14:01:00.000000Z)")
+
+
+def test_the_refusal_says_which_source_had_no_good_poll_and_which_had_a_gap(store):
+    polls(store, "finnhub_general", [0, 9])
+    with pytest.raises(NoRecord) as raised:
+        store.items(at(0), at(9), at(9), require={"finnhub_general": INTERVAL, "gdelt": 900.0})
+    text = str(raised.value)
+    assert "gdelt has no successful poll in or before the span" in text
+    assert "finnhub_general went longer than two poll intervals plus 30 s" in text
+
+
 def test_an_unrequired_source_with_a_gap_does_not_block_a_read(store):
     polls(store, "finnhub_general", range(0, 10))
     store.record([item()], recorded_at=at(1))

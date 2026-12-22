@@ -1211,6 +1211,8 @@ it leaves about 120 seconds, and 145 seconds when the next poll has one time-out
 Two missed polls in a row usually are a gap, because they leave about 180 seconds.
 The rule measures time and does not count polls: two missed polls after a good
 poll that took 45 seconds leave only 135 seconds unobserved, and that is not a gap.
+The same limit applies at both ends of a span, and in a live read to the time from
+the last good poll to now.
 
 `gdelt` is the one **optional** source: a reader can do without it (the trading
 reader requires `finnhub_general`, `edgar_8k` and `rss:fed-press`), and GDELT
