@@ -5,6 +5,11 @@ the most the endpoint serves; at about a hundred 8-Ks in a minute some would
 fall between two polls, which a busy earnings morning can do. Each entry carries
 a CIK and no ticker, so `tickers` stays empty and the CIK is in the headline.
 
+A filing made by several companies is listed once for each of them, all under
+one accession number. The id of an item is therefore the accession number and
+the CIK. With the accession number alone the store would read each company as an
+edit of the one before it, and write them all again on every poll.
+
 SEC fair access needs a real contact address in the User-Agent, so a missing
 `SEC_EMAIL` stops the source and names the variable.
 """
@@ -49,7 +54,8 @@ def _entry(element: Any) -> RawItem:
         if link.get("rel", "alternate") == "alternate" and link.get("href"):
             url = link.get("href")
             break
-    return RawItem(source=NAME, source_id=source_id, headline=title, url=url,
+    return RawItem(source=NAME, source_id=f"{source_id}:cik={match['cik']}",
+                   headline=title, url=url,
                    body=_text(element, "summary") or None,
                    published_raw=_text(element, "updated") or None)
 
