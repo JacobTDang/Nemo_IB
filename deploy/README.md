@@ -1136,8 +1136,16 @@ seconds later in the same poll, when a request fails: a time-out, a network
 error, a 404, a 5xx, or a body that is not a feed. The log gets one line that
 ends `asking again in 5 s`. If the second request works, the poll is a good one.
 If it fails too, the poll is a failed one with the second error. A refusal (401,
-403, 429) is not asked again, and neither is `gdelt`. The coverage rule does not
-change: two good polls more than two intervals apart are still a gap.
+403, 429) is not asked again, and neither is `gdelt`.
+
+**The coverage rule.** A source has a gap when it goes unobserved for longer than
+two of its intervals plus 30 seconds. The time runs from the end of one good poll
+to the end of the next one. The limit is 150 seconds for a source that is polled
+every minute, and 1830 seconds for `gdelt`. One missed poll is usually not a gap:
+it leaves about 120 seconds, and 145 seconds when the next poll has one time-out.
+Two missed polls in a row usually are a gap, because they leave about 180 seconds.
+The rule measures time and does not count polls: two missed polls after a good
+poll that took 45 seconds leave only 135 seconds unobserved, and that is not a gap.
 
 `gdelt` is the one **optional** source: a reader can do without it (the trading
 reader requires `finnhub_general`, `edgar_8k` and `rss:fed-press`), and GDELT
@@ -1309,7 +1317,8 @@ where to see it, and `docker inspect` shows that body. Every answer carries
 
 `require` is a comma-separated list of sources the caller cannot do without, for
 example `finnhub_general,edgar_8k,rss:fed-press`. It is required, and an unknown
-name is a 400. A required source with a gap in the span makes the answer **409**,
+name is a 400. A required source with a gap in the span (see "The coverage rule"
+above) makes the answer **409**,
 with the source and the gap. It is never an empty list. A source that is not
 required is reported in `coverage` and never blocks. GDELT is optional, slow and
 fails often, so a caller should not require it.

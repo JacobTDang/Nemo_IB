@@ -416,7 +416,7 @@ def test_an_unknown_min_impact_is_refused(store):
 
 # ----------------------------------------------------------------- coverage
 
-INTERVAL = 60.0   # seconds; a gap over 2 x this is a gap in the record
+INTERVAL = 60.0   # seconds; over 2 x this plus 30 s with no good poll is a gap
 
 
 def polls(store, source, minutes, *, error=None):
@@ -436,21 +436,35 @@ def test_a_span_with_a_poll_every_interval_is_covered(store):
     assert got.polls == 20
 
 
-def test_a_gap_longer_than_two_intervals_is_a_gap_with_its_bounds(store):
+def test_a_long_gap_is_a_gap_with_its_bounds(store):
     polls(store, "finnhub_general", [0, 1, 2, 3, 10, 11, 12])
     got = cover(store, 0, 12)
     assert not got.covered
     assert got.gaps == (("2026-12-15T14:03:00.000000Z", "2026-12-15T14:10:00.000000Z"),)
 
 
-def test_a_gap_of_exactly_two_intervals_is_not_a_gap(store):
-    polls(store, "finnhub_general", [0, 2, 4])
-    assert cover(store, 0, 4).covered
+@pytest.mark.parametrize("source, interval, limit", [
+    ("finnhub_general", 60, 150),
+    ("gdelt", 900, 1830),
+])
+def test_the_limit_is_two_intervals_plus_thirty_seconds(store, source, interval, limit):
+    """Exactly the limit is covered and a millisecond more is a gap. The grace is
+    30 s for every source: it does not grow with the interval."""
+    def covered(name, seconds):
+        end = at() + timedelta(seconds=seconds)
+        for moment in (at(), end):
+            store.log_poll(name, moment - timedelta(seconds=1), moment, 1)
+        return store.coverage(name, at(), end, interval_s=interval, known_at=end).covered
+
+    assert covered(source, limit)
+    assert not covered(f"{source}-late", limit + 0.001)
 
 
-def test_a_gap_just_over_two_intervals_is_a_gap(store):
-    polls(store, "finnhub_general", [0, 2.01, 4])
-    assert not cover(store, 0, 4).covered
+def test_the_limit_holds_before_the_first_poll_and_after_the_last(store):
+    polls(store, "finnhub_general", [10])
+    assert cover(store, 7.5, 10).covered and cover(store, 10, 12.5).covered
+    assert not cover(store, 7.49, 10).covered
+    assert not cover(store, 10, 12.51).covered
 
 
 def test_a_failed_poll_does_not_count(store):
@@ -549,6 +563,7 @@ def test_a_required_source_with_a_gap_raises_norecord(store):
     assert raised.value.source == "finnhub_general"
     assert "finnhub_general" in str(raised.value)
     assert "2026-12-15T14:01:00.000000Z" in str(raised.value)
+    assert "two poll intervals plus 30 s" in str(raised.value), "it states the rule"
 
 
 def test_a_source_that_was_never_polled_raises_not_an_empty_list(store):
