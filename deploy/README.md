@@ -1263,8 +1263,7 @@ The kinds of failure are not the same:
   after two bad replies. In an outage no item is answered, so no item gets a second strike and
   all stay queued. A bad key, a spent quota or a connection that was never made is
   never a strike. In a partial outage, when most but not all requests fail, some healthy
-  items can also end as `unlabelled`: 142 of 2,200 in a simulation with 70% of the
-  requests failing.
+  items can also end as `unlabelled`.
 - **Five rejected requests in a row** are a refusal too. When the service removes a
   model, it answers 404 to every headline, and each 404 looks like a fault of
   its item. The thread counts the 4xx that it takes for item failures since the
