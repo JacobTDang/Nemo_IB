@@ -1248,12 +1248,15 @@ The kinds of failure are not the same:
   two refusals post nothing. A green card follows only a red one that went out.
   If this wrote `unlabelled` for each item, one wrong key would fill the table
   with rows that nothing labels again.
-- **One item that always fails.** A 5xx, a time-out or an answer with no message can
-  also be the fault of one headline. After such a failure the item goes behind the
-  others. It gets a strike when the service has answered another item since its last
-  strike. At the fourth strike it gets `unlabelled` and the error text, as after two
-  bad replies. In an outage no item is answered, so no item gets a second strike and
-  all stay queued. A bad key or a spent quota is never a strike.
+- **One item that always fails.** A 5xx, a dropped connection, a time-out or an answer
+  with no message can also be the fault of one headline. After such a failure the item
+  goes behind the others. It gets a strike when the service has answered another item
+  since its last strike. At the fourth strike it gets `unlabelled` and the error text, as
+  after two bad replies. In an outage no item is answered, so no item gets a second strike and
+  all stay queued. A bad key, a spent quota or a connection that was never made is
+  never a strike. In a partial outage, when most but not all requests fail, some healthy
+  items can also end as `unlabelled`: 142 of 2,200 in a simulation with 70% of the
+  requests failing.
 - **Five rejected requests in a row** are a refusal too. When the service removes a
   model, it answers 404 to every headline, and each 404 looks like a fault of
   its item. The thread counts the 4xx that it takes for item failures since the

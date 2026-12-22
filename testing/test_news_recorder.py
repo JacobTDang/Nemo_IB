@@ -820,6 +820,18 @@ def test_a_fresh_item_that_always_fails_does_not_hold_back_the_other_fresh_ones(
     assert stub.seen == ["Headline 3", "Headline 2", "Headline 1", "Headline 3"]
 
 
+def test_a_fresh_item_that_failed_once_is_asked_for_again_before_the_backlog(store):
+    """Behind the backlog it would wait out its ten minutes. With one request in
+    five failing, that cost a day 77 of its 420 live labels."""
+    store.record([item(n) for n in (1, 2, 3)], recorded_at=T0)
+    store.record([item(9)], recorded_at=LATE)
+    stub = StubClassifier(lambda call: clf.ProviderError("HTTP 502", suspect_item=True)
+                          if call == 1 else clf.Classification("low", []))
+    classify_loop(store, stub, FakeStop(loops=2), Poster())
+    assert stub.seen == ["Headline 9", "Headline 9", "Headline 1", "Headline 2",
+                         "Headline 3"]
+
+
 def test_an_outage_never_gives_an_item_up_however_long_it_is(store):
     """No other item was answered in between, so nothing says it is the item."""
     store.record([item(1), item(2)], recorded_at=T0)
@@ -1155,6 +1167,59 @@ def test_the_queue_is_labelled_again_when_groq_accepts_requests_again(store):
     assert store.unlabelled(10) == []
     assert stop.delays == [5.0, 10.0, 20.0, 5.0]
     assert len(post.cards) == 2 and "labelling again" in post.cards[1]
+
+
+def openrouter_failing(error, fails):
+    """A real OpenRouterClassifier over a stub transport that raises `error` for
+    each headline that `fails` picks, and labels the others."""
+    import httpx
+
+    asked = []
+
+    def handler(request):
+        content = json.loads(request.content)["messages"][1]["content"]
+        headline = content.removeprefix("HEADLINE: ").split("\n")[0]
+        asked.append(headline)
+        if fails(headline):
+            raise error
+        label = json.dumps({"impact": "low", "markets": []})
+        return httpx.Response(200, json={"choices": [{"message": {"content": label}}]})
+
+    client = clf.OpenRouterClassifier(
+        clf.Secret("sk-or-v1-test-key"), model="vendor/model:free",
+        limiter=OpenLimiter(), transport=httpx.MockTransport(handler))
+    return client, asked
+
+
+def connection_errors():
+    import httpx
+
+    return [httpx.RemoteProtocolError("Server disconnected without sending a response."),
+            httpx.ReadError("reset"), httpx.ReadTimeout("slow")]
+
+
+@pytest.mark.parametrize("error", connection_errors(), ids=lambda e: type(e).__name__)
+def test_an_old_item_that_always_drops_the_connection_or_times_out_is_ended(store, error):
+    """It was never ended: 250 requests and 98 cards in one simulated day."""
+    store.record([item(n) for n in range(1, 10)], recorded_at=T0)
+    client, asked = openrouter_failing(error, lambda h: h == "Headline 1")
+    sim = Sim(LATE)
+    arrive = FreshEveryMinute(store, sim)
+    classify_loop(store, client, SimStop(sim, 2, arrive), Poster(), now=sim)
+    assert recorder.GIVE_UP_AFTER <= asked.count("Headline 1") < 25
+    rows = store.items(T0, sim.t, sim.t, require={}, live_only=False)
+    [ended] = [r["label"] for r in rows if r["label"]
+               and r["label"]["impact"] == "unlabelled"]
+    assert type(error).__name__ in ended["error"]
+    assert [r["label"] for r in rows if r["headline"] == "Headline 1"] == [ended]
+
+
+@pytest.mark.parametrize("error", connection_errors(), ids=lambda e: type(e).__name__)
+def test_an_outage_that_drops_every_connection_ends_no_item(store, error):
+    store.record([item(1), item(2)], recorded_at=T0)
+    client, asked = openrouter_failing(error, lambda h: True)
+    classify_loop(store, client, FakeStop(loops=60), Poster())
+    assert len(asked) == 60 and label_rows(store) == []
 
 
 # ------------------------------------------------------ a service with a daily quota

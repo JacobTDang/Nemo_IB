@@ -77,6 +77,8 @@ from news.store import NewsStore, utc_now
 SERVICE_REFUSALS = frozenset({401, 403, 429})
 # That many such 4xx in a row, with no HTTP 200 between them, is an outage.
 REJECTIONS_BEFORE_OUTAGE = 5
+# No connection was made, so the headline was never sent and is not the cause.
+NEVER_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError)
 MODEL = "llama-3.1-8b-instant"
 KEY_ENV = "GROQ_API_KEY"
 MODE_ENV = "NEWS_CLASSIFIER"
@@ -122,8 +124,8 @@ class ProviderError(ClassifierError):
 
     `wait_s` is how long the service asked us to wait, 0 when it did not say.
     `suspect_item` is True for a failure that one headline can also cause, such
-    as a 502 or a time-out. A key or a quota is never one. One failure does not
-    tell the two apart, so the recorder's queue counts them.
+    as a 502, a dropped connection or a time-out. A key or a quota is never one.
+    One failure does not tell the two apart, so the recorder's queue counts them.
     """
 
     def __init__(self, message: str, *, wait_s: float = 0.0,
@@ -373,7 +375,7 @@ class ChatClassifier:
         except httpx.HTTPError as exc:
             raise ProviderError(
                 f"{self.service} request failed: {type(exc).__name__}",
-                suspect_item=isinstance(exc, httpx.ReadTimeout)) from None
+                suspect_item=not isinstance(exc, NEVER_SENT)) from None
         return response, b"".join(chunks)
 
     def _is_about_the_item(self, status: Optional[int], error: Any) -> bool:

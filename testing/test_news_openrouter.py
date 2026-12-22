@@ -162,6 +162,25 @@ def test_the_limiter_leaves_room_under_the_twenty_a_minute_of_free_models():
     assert c._limiter._max == clf.OpenRouterClassifier.rpm == 12
 
 
+def test_a_second_attempt_waits_for_the_limiter_too(store):
+    """A bad reply is tried once more at once. Not paced, those requests go over
+    12 a minute, into the 8 that are kept for the trading agent."""
+    events = []
+
+    class Limiter:
+        def acquire(self):
+            events.append("acquire")
+
+    def handler(request):
+        events.append("request")
+        return httpx.Response(200, json={"choices": [{"message": {"content": "no"}}]})
+
+    c = clf.OpenRouterClassifier(clf.Secret(KEY), model=MODEL, limiter=Limiter(),
+                                 transport=httpx.MockTransport(handler))
+    clf.label_item(store, c, store.unlabelled()[0], now=lambda: T0)
+    assert events == ["acquire", "request"] * 2
+
+
 # ------------------------------------------------- the service or the headline
 
 @pytest.mark.parametrize("answer", [
@@ -243,6 +262,25 @@ def test_only_a_failure_that_one_headline_can_cause_makes_the_item_suspect(answe
     assert raised.value.suspect_item is suspect
 
 
+@pytest.mark.parametrize("error, suspect", [
+    (httpx.RemoteProtocolError("Server disconnected"), True),
+    (httpx.ReadError("reset"), True), (httpx.WriteError("broken pipe"), True),
+    (httpx.ReadTimeout("slow"), True), (httpx.WriteTimeout("slow"), True),
+    (httpx.ConnectError("refused"), False), (httpx.ConnectTimeout("slow"), False),
+    (httpx.ProxyError("refused"), False),
+], ids=lambda v: type(v).__name__ if isinstance(v, Exception) else str(v))
+def test_a_connection_that_fails_after_the_headline_was_sent_makes_it_suspect(error, suspect):
+    """With no connection the headline never left, so it cannot be the cause."""
+    def handler(request):
+        raise error
+
+    c = clf.OpenRouterClassifier(clf.Secret(KEY), model=MODEL, limiter=OpenLimiter(),
+                                 transport=httpx.MockTransport(handler))
+    with pytest.raises(clf.ProviderError, match=type(error).__name__) as raised:
+        c.classify("x")
+    assert raised.value.suspect_item is suspect
+
+
 def test_a_model_that_is_gone_becomes_an_outage_at_the_fifth_rejection():
     c, _ = make(refusal(404, "No endpoints found"))
     for _ in range(clf.REJECTIONS_BEFORE_OUTAGE - 1):
@@ -310,9 +348,10 @@ def dripping(spaces):
 def test_a_request_that_is_kept_open_past_the_time_out_is_an_outage(store):
     """OpenRouter sends a blank every three seconds while a model works. Measured
     on 2026-12-21: a long answer ran for 104 seconds under a time-out of 30."""
-    with pytest.raises(clf.ProviderError, match="30 s"):
+    with pytest.raises(clf.ProviderError, match="30 s") as raised:
         clf.label_item(store, dripping(1000), store.unlabelled()[0], now=lambda: T0)
     assert len(store.unlabelled()) == 1
+    assert raised.value.suspect_item is True, "one headline can cause it"
 
 
 def test_blanks_before_an_answer_in_time_do_no_harm():
