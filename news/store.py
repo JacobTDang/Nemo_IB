@@ -531,6 +531,14 @@ class NewsStore:
         return [{"id": row["id"], "headline": row["headline"],
                  "recorded_at": row["recorded_at"]} for row in rows]
 
+    def late_labels(self, day: str) -> int:
+        """How many labels written on the UTC `day` (YYYY-MM-DD) are not live."""
+        with self._read() as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM news_label "
+                "WHERE live = 0 AND substr(labelled_at, 1, 10) = ?",
+                (day,)).fetchone()[0]
+
     def labels_after(self, label_id: int, require: Mapping[str, float], *,
                      since: Moment, now: Optional[Moment] = None,
                      min_impact: Optional[str] = None,

@@ -21,7 +21,7 @@ from collections import deque
 from datetime import datetime, timedelta
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
-from news.classifier import GroqClassifier, ProviderError, classifier_mode, label_item
+from news.classifier import CLASSIFIERS, ProviderError, classifier_mode, label_item
 from news.sources import (HttpStatusError, PartialFetch, Source, SourceError, all_sources,
                           optional_names)
 from news.store import LIVE_WINDOW, NewsStore, _as_datetime, iso_utc, utc_now
@@ -215,6 +215,10 @@ class LabelQueue:
     - After `backlog_every` labels from the window, the next label goes to the
       backlog if it has anything. Fresh items may keep arriving for ever, and
       the backlog must still move.
+    - `backlog_per_day` is the most labels the backlog gets in one UTC day, for
+      a service with a daily quota. The rest of it is held until the next day.
+      The count starts from the labels in the store, so a restart does not give
+      the backlog a second share.
 
     The items are held in memory, in id order, which is the order they were
     recorded in. Each is only its id, its headline and the time it was recorded,
@@ -225,10 +229,14 @@ class LabelQueue:
     """
 
     def __init__(self, store: NewsStore, *, window: timedelta = LIVE_WINDOW,
-                 backlog_every: int = BACKLOG_EVERY, chunk: int = 500):
+                 backlog_every: int = BACKLOG_EVERY,
+                 backlog_per_day: Optional[int] = None, chunk: int = 500):
         self._store = store
         self._window = window
         self._every = backlog_every
+        self._per_day = backlog_per_day
+        self._day = ""
+        self._late_labels = 0
         self._chunk = chunk
         self._items: Deque[Dict[str, Any]] = deque()
         self._loaded = 0
@@ -249,8 +257,20 @@ class LabelQueue:
         """How many items wait for a label, the one picked last included."""
         return len(self._items)
 
+    def _backlog_is_open(self, now: datetime) -> bool:
+        if self._per_day is None:
+            return True
+        day = iso_utc(now)[:10]
+        if day != self._day:
+            self._day, self._late_labels = day, self._store.late_labels(day)
+        return self._late_labels < self._per_day
+
     def pick(self, now: datetime) -> Optional[Dict[str, Any]]:
-        """The item to label next at `now`, or None. `done` takes it off."""
+        """The item to label next at `now`, or None. `done` takes it off.
+
+        None with a `depth` above 0 means the backlog has had its share of the
+        day.
+        """
         if not self._items:
             return None
         cutoff = iso_utc(now - self._window)
@@ -258,6 +278,10 @@ class LabelQueue:
         backlog = oldest["recorded_at"] < cutoff
         fresh = newest["recorded_at"] >= cutoff
         from_backlog = backlog and (not fresh or self._fresh_run >= self._every)
+        if from_backlog and not self._backlog_is_open(now):
+            if not fresh:
+                return None
+            from_backlog = False
         item = oldest if from_backlog else newest
         self._picked = (item, from_backlog)
         return item
@@ -270,6 +294,7 @@ class LabelQueue:
         if from_backlog:
             self._items.popleft()
             self._fresh_run = 0
+            self._late_labels += 1
         else:
             self._items.pop()
             self._fresh_run += 1
@@ -289,7 +314,8 @@ def run_classifier(store: NewsStore, classifier: Any, stop: Any,
 
     A `ProviderError` (a refused key, a quota, an outage) writes nothing. The
     item stays queued and is tried again after a wait that doubles to five
-    minutes. After three refusals in a row `post` gets one card, and it gets one
+    minutes, or after the wait the service asked for if that is longer, and
+    never more than five minutes. After three refusals in a row `post` gets one card, and it gets one
     more when a label is written after that. A fresh item that arrives during
     the wait is tried first.
 
@@ -301,24 +327,33 @@ def run_classifier(store: NewsStore, classifier: Any, stop: Any,
     grow in commit order.
     """
     watch = ClassifierWatch(post)
-    queue = LabelQueue(store)
+    queue = LabelQueue(store, backlog_per_day=getattr(
+        classifier, "backlog_per_day", None))
     last_logged: Optional[float] = None
+    held_on = ""
     while not stop.is_set():
         queue.refill()
         tick = monotonic()
         if last_logged is None or tick - last_logged >= QUEUE_LOG_S:
             last_logged = tick
             _warn(f"classifier: queue depth {queue.depth()}")
-        item = queue.pick(now())
+        moment = now()
+        item = queue.pick(moment)
         if item is None:
+            today = iso_utc(moment)[:10]
+            if queue.depth() and held_on != today:
+                held_on = today
+                _warn(f"classifier: the backlog has had its labels for today; "
+                      f"{queue.depth()} items are held until 00:00 UTC. Fresh "
+                      f"items are still labelled")
             stop.wait(idle_s)
             continue
         try:
             label_item(store, classifier, item, now=now)
         except ProviderError as exc:
             watch.failed(str(exc))
-            delay = min(BACKOFF_MAX_S,
-                        BACKOFF_START_S * 2 ** min(watch.failures - 1, 16))
+            backoff = BACKOFF_START_S * 2 ** min(watch.failures - 1, 16)
+            delay = min(BACKOFF_MAX_S, max(backoff, exc.wait_s))
             _warn(f"classifier: {exc}; no label written, trying again in {delay:g} s")
             stop.wait(delay)
             continue
@@ -409,7 +444,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for source in sources:
             source.check()
         mode = classifier_mode()
-        classifier = GroqClassifier.from_env() if mode == "groq" else None
+        classifier = CLASSIFIERS[mode].from_env() if mode != "off" else None
     except (discord_post.DiscordError, RuntimeError, ValueError) as exc:
         _warn(f"cannot start: {exc}")
         return 2

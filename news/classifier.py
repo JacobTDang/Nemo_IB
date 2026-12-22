@@ -1,10 +1,11 @@
-"""Impact labels from Groq, for the news recorder.
+"""Impact labels from Groq or OpenRouter, for the news recorder.
 
-A thin `httpx` client for Groq's chat completions endpoint with its own limiter
-of 25 requests a minute. The image ships neither `agent/` nor the `openai` and
-`ollama` packages its Groq template imports, so this does not reuse them. The
-prompt is modelled on `agent/Materiality_Classifier.py`'s, written for two
-futures markets.
+A thin `httpx` client for a chat completions endpoint with its own limiter: 25
+requests a minute for Groq, 15 for OpenRouter. The image ships neither `agent/`
+nor the `openai` and `ollama` packages its Groq template imports, so this does
+not reuse them. The prompt is modelled on `agent/Materiality_Classifier.py`'s,
+written for two futures markets. Both services get the same prompt, and their
+replies go through the same checks.
 
 An item is labelled from its headline alone. A reply that does not match the
 schema is tried once more. After the second failure the item gets `impact =
@@ -19,23 +20,33 @@ Otherwise one bad key would fill the table with `unlabelled` rows that nothing
 labels again.
 
 Any other 4xx (400, 413, 422) is about the request, and Groq can answer 400
-(`json_validate_failed`) for one headline alone. That is an item failure like a
+(`json_validate_failed`) for one headline alone. So is an OpenRouter 403 that
+says a content filter declined the text. That is an item failure like a
 reply that does not parse: tried once more, then `unlabelled`. Treated as an
 outage it would be retried for ever and stop every label behind it.
 
-A model that Groq has removed answers 404 to every headline, though, and read as
+A model that the service has removed answers 404 to every headline, though, and read as
 item failures that would fill the queue with `unlabelled` rows. So the client
 counts the 4xx it has taken for item failures since its last HTTP 200. The fifth
-raises `ProviderError`, with the status and Groq's reason, and so does each one
-after it until Groq answers a request. Two items are written `unlabelled` before
+raises `ProviderError`, with the status and the reason, and so does each one
+after it until the service answers a request. Two items are written `unlabelled` before
 that, never more.
 
 The version of a label is a hash of the prompt and the model. Change either and
 new labels carry a new version, and old labels stay as they were.
 
+**OpenRouter is for free models only.** `NEWS_OPENROUTER_MODEL` must end in
+`:free`, or the recorder refuses to start. There is no default model, and no
+request names a second one, so nothing can fall back to a paid model. Free
+models share one quota for the account: 20 requests a minute and 1,000 a UTC day
+(50 a day with less than 10 credits bought). `backlog_per_day` keeps old items
+from spending it, because a label on an old item is not live and a fresh
+headline without a label is not seen.
+
 The classifier can be switched off, with `NEWS_CLASSIFIER=off`, and only that
-way. The default is `groq`, and `groq` without a key refuses to start. A key
-that is missing never turns the classifier off. The recorder and the news API
+way. The default is `groq`. `groq` and `openrouter` refuse to start without
+their own key, and one never stands in for the other. A key that is missing
+never turns the classifier off. The recorder and the news API
 both read the setting, so a reader of the API can tell a record with no labels
 from a quiet one.
 """
@@ -43,6 +54,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -51,14 +63,13 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable, Deque, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, FrozenSet, List, Optional, Tuple
 
 import httpx
 
 from common.secret import Secret
 from news.store import NewsStore, utc_now
 
-URL = "https://api.groq.com/openai/v1/chat/completions"
 # A 4xx in this set is about the service: the key, the quota. Any other 4xx is
 # about the request and so about one item. A 3xx or a 5xx is the service.
 SERVICE_REFUSALS = frozenset({401, 403, 429})
@@ -67,7 +78,12 @@ REJECTIONS_BEFORE_OUTAGE = 5
 MODEL = "llama-3.1-8b-instant"
 KEY_ENV = "GROQ_API_KEY"
 MODE_ENV = "NEWS_CLASSIFIER"
-MODES = ("groq", "off")
+MODES = ("groq", "openrouter", "off")
+OPENROUTER_KEY_ENV = "OPENROUTER_API_KEY"
+OPENROUTER_MODEL_ENV = "NEWS_OPENROUTER_MODEL"
+# `vendor/model:free` and nothing else. An id that starts with `~` is an alias
+# of a vendor's newest model: what it runs can change while the id does not.
+_FREE_MODEL = re.compile(r"[^\s/:#,~][^\s/:#,]*/[^\s/:#,]+:free")
 RPM = 25
 TIMEOUT_S = 30.0
 ATTEMPTS = 2
@@ -99,7 +115,14 @@ class ClassifierError(RuntimeError):
 
 
 class ProviderError(ClassifierError):
-    """The service failed, not the item: a refused key, a quota, an outage."""
+    """The service failed, not the item: a refused key, a quota, an outage.
+
+    `wait_s` is how long the service asked us to wait, 0 when it did not say.
+    """
+
+    def __init__(self, message: str, *, wait_s: float = 0.0):
+        super().__init__(message)
+        self.wait_s = wait_s
 
 
 @dataclass(frozen=True)
@@ -109,18 +132,29 @@ class Classification:
 
 
 def parse_mode(raw: Optional[str]) -> str:
-    """`groq` or `off`. Unset or empty is `groq`. Anything else is refused."""
-    value = (raw or "").strip().lower() or MODES[0]
+    """`groq`, `openrouter` or `off`. Unset or empty is `groq`. Anything else is refused."""
+    value = (raw or "").strip().lower() or "groq"
     if value not in MODES:
         raise RuntimeError(
-            f"{MODE_ENV} is {raw!r}. It must be {MODES[0]!r} (the default: "
-            f"label through Groq) or {MODES[1]!r} (record headlines, label none)")
+            f"{MODE_ENV} is {raw!r}. It must be 'groq' (the default: label "
+            f"through Groq), 'openrouter' (label through a free OpenRouter "
+            f"model) or 'off' (record headlines, label none)")
     return value
 
 
 def classifier_mode() -> str:
-    """The classifier setting from the environment: `groq` or `off`."""
+    """The classifier setting from the environment, one of `MODES`."""
     return parse_mode(os.environ.get(MODE_ENV))
+
+
+def check_free_model(model: str) -> str:
+    """`model` when it is the id of one free OpenRouter model. Else refused."""
+    if not _FREE_MODEL.fullmatch(model):
+        raise RuntimeError(
+            f"{OPENROUTER_MODEL_ENV} is {model!r}. It must be the id of one free "
+            f"OpenRouter model, 'vendor/model:free'. Only free models are "
+            f"allowed, and an alias that starts with '~' is not one model.")
+    return model
 
 
 def version_of(prompt: str, model: str) -> str:
@@ -179,83 +213,227 @@ def _parse(content: Any) -> Classification:
     return Classification(impact.strip().lower(), markets)
 
 
-class GroqClassifier:
-    def __init__(self, key: Secret, *, model: str = MODEL, prompt: str = PROMPT,
+def _asked_wait(headers: httpx.Headers) -> float:
+    """The seconds a refusal asks us to wait, or 0.
+
+    `Retry-After` is in seconds. `X-RateLimit-Reset`, which OpenRouter sends for
+    its own free-model limits, is a time in milliseconds since the epoch. A
+    value that is not a number, or is in the past, is no wait: the backoff of
+    the recorder is the least it waits anyway.
+    """
+    def number(name: str) -> Optional[float]:
+        try:
+            value = float(headers[name])
+        except (KeyError, ValueError):
+            return None
+        return value if math.isfinite(value) else None
+
+    wait = number("retry-after")
+    if wait is None:
+        reset = number("x-ratelimit-reset")
+        wait = reset / 1000 - time.time() if reset is not None else 0.0
+    return max(0.0, wait)
+
+
+def _required_key(key: Secret, name: str) -> Secret:
+    if not key:
+        raise RuntimeError(
+            f"{name} is not set. The classifier cannot label news "
+            f"without it. Set {name} in the .env file, or run without "
+            f"labels on purpose with {MODE_ENV}=off.")
+    return key
+
+
+class ChatClassifier:
+    """One model behind one chat completions endpoint. A subclass names both."""
+
+    mode: str
+    service: str
+    url: str
+    rpm: int
+    refusals: FrozenSet[int] = SERVICE_REFUSALS
+    # How many labels a UTC day may go to items past the live window. None is
+    # no limit. The recorder's queue reads it.
+    backlog_per_day: Optional[int] = None
+    # What the request body holds besides the model and the messages.
+    options: Dict[str, Any] = {}
+
+    def __init__(self, key: Secret, *, model: str, prompt: str = PROMPT,
                  transport: Optional[httpx.BaseTransport] = None,
-                 limiter: Optional[Any] = None, timeout: float = TIMEOUT_S):
+                 limiter: Optional[Any] = None, timeout: float = TIMEOUT_S,
+                 clock: Callable[[], float] = time.monotonic):
         self._key = key
+        self._clock = clock
         self.model = model
         self._prompt = prompt
         self._transport = transport
-        self._limiter = limiter if limiter is not None else RateLimiter()
+        self._limiter = limiter if limiter is not None else RateLimiter(self.rpm)
         self._timeout = timeout
         self._rejections = 0
-        self.name = f"groq:{model}"
+        self.name = f"{self.mode}:{model}"
         self.version = version_of(prompt, model)
-
-    @classmethod
-    def from_env(cls, **kwargs: Any) -> "GroqClassifier":
-        key = Secret((os.environ.get(KEY_ENV) or "").strip())
-        if not key:
-            raise RuntimeError(
-                f"{KEY_ENV} is not set. The classifier cannot label news "
-                f"without it. Set {KEY_ENV} in the .env file, or run without "
-                f"labels on purpose with {MODE_ENV}=off.")
-        return cls(key, **kwargs)
 
     def classify(self, headline: str) -> Classification:
         """Label one headline.
 
         Raises `ProviderError` when the service fails, and `ClassifierError`
-        when its reply does not match the schema or Groq rejects this request.
+        when its reply does not match the schema or it rejects this request.
         The `REJECTIONS_BEFORE_OUTAGE`th rejection in a row is a `ProviderError`.
         """
         self._limiter.acquire()
         body = {"model": self.model, "temperature": 0, "max_tokens": MAX_TOKENS,
-                "response_format": {"type": "json_object"},
+                "response_format": {"type": "json_object"}, **self.options,
                 "messages": [{"role": "system", "content": self._prompt},
                              {"role": "user",
                               "content": f"HEADLINE: {headline}\n\nLabel this headline."}]}
-        try:
-            with httpx.Client(transport=self._transport,
-                              timeout=self._timeout) as client:
-                response = client.post(
-                    URL, json=body,
-                    headers={"Authorization": f"Bearer {self._key.reveal()}"})
-        except httpx.HTTPError as exc:
-            raise ProviderError(
-                f"Groq request failed: {type(exc).__name__}") from None
+        response, answer = self._post(body)
         if response.status_code != 200:
-            message = (f"Groq answered HTTP {response.status_code}"
-                       + self._detail(response))
-            status = response.status_code
-            if 400 <= status < 500 and status not in SERVICE_REFUSALS:
+            error = self._error_of(answer)
+            message = (f"{self.service} answered HTTP {response.status_code}"
+                       + self._detail(error))
+            if self._is_about_the_item(response.status_code, error):
                 self._rejections += 1
                 if self._rejections >= REJECTIONS_BEFORE_OUTAGE:
                     raise ProviderError(
                         f"{message} ({self._rejections} rejected requests in a row)")
                 raise ClassifierError(message)
-            raise ProviderError(message)
-        self._rejections = 0
+            raise ProviderError(message, wait_s=_asked_wait(response.headers))
         try:
-            payload = response.json()
+            payload = json.loads(answer)
         except ValueError:
-            raise ProviderError("Groq's response is not JSON") from None
+            raise ProviderError(f"{self.service}'s response is not JSON") from None
         try:
-            content = payload["choices"][0]["message"]["content"]
+            choice = payload["choices"][0]
+            content = choice["message"]["content"]
         except (KeyError, IndexError, TypeError):
             raise ProviderError(
-                "Groq's response has no message content") from None
+                f"{self.service}'s response has no message content"
+                + self._detail(self._error_of(answer))) from None
+        if choice.get("error") or choice.get("finish_reason") == "error":
+            # OpenRouter: the model's host failed after the 200 was sent.
+            raise ProviderError(
+                f"{self.service} answered HTTP 200 with an error"
+                + self._detail(choice.get("error")))
+        self._rejections = 0
         return _parse(content)
 
-    def _detail(self, response: httpx.Response) -> str:
+    def _post(self, body: Dict[str, Any]) -> Tuple[httpx.Response, bytes]:
+        """Send one request and read the whole answer inside the time-out.
+
+        httpx starts its time-out again at every chunk, and OpenRouter keeps a
+        slow request open with blanks, so the total is checked here.
+        """
+        deadline = self._clock() + self._timeout
+        chunks: List[bytes] = []
         try:
-            message = response.json()["error"]["message"]
+            with httpx.Client(transport=self._transport,
+                              timeout=self._timeout) as client:
+                with client.stream(
+                        "POST", self.url, json=body,
+                        headers={"Authorization": f"Bearer {self._key.reveal()}"}
+                        ) as response:
+                    for chunk in response.iter_bytes():
+                        chunks.append(chunk)
+                        if self._clock() > deadline:
+                            raise ProviderError(
+                                f"{self.service} did not finish its answer in "
+                                f"{self._timeout:g} s")
+        except httpx.HTTPError as exc:
+            raise ProviderError(
+                f"{self.service} request failed: {type(exc).__name__}") from None
+        return response, b"".join(chunks)
+
+    def _is_about_the_item(self, status: int, error: Any) -> bool:
+        return 400 <= status < 500 and status not in self.refusals
+
+    @staticmethod
+    def _error_of(answer: bytes) -> Any:
+        try:
+            return json.loads(answer)["error"]
         except (ValueError, KeyError, TypeError):
-            return ""
+            return None
+
+    def _detail(self, error: Any) -> str:
+        message = error.get("message") if isinstance(error, dict) else None
         if not isinstance(message, str):
             return ""
         return ": " + self._key.scrub(message)[:200]
+
+
+class GroqClassifier(ChatClassifier):
+    mode = "groq"
+    service = "Groq"
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    rpm = RPM
+
+    def __init__(self, key: Secret, *, model: str = MODEL, **kwargs: Any):
+        super().__init__(key, model=model, **kwargs)
+
+    @classmethod
+    def from_env(cls, **kwargs: Any) -> "GroqClassifier":
+        key = Secret((os.environ.get(KEY_ENV) or "").strip())
+        return cls(_required_key(key, KEY_ENV), **kwargs)
+
+
+class OpenRouterClassifier(ChatClassifier):
+    """One free OpenRouter model, and no other.
+
+    `reasoning` is off because `MAX_TOKENS` holds a label and nothing more. A
+    model that cannot switch it off answers 400 to every request, and the fifth
+    of those is an outage with that reason in its error.
+    """
+
+    mode = "openrouter"
+    service = "OpenRouter"
+    url = "https://openrouter.ai/api/v1/chat/completions"
+    # The limit is 20 a minute for the account, whichever key or program asks.
+    rpm = 15
+    # 402 is no credit and 408 is a time-out: neither is about the headline.
+    refusals = SERVICE_REFUSALS | {402, 408}
+    # Of 1,000 requests a day. The sources bring about 400 new items on a busy
+    # weekday, and the rest is for second attempts and the account's other uses.
+    backlog_per_day = 300
+    options = {"reasoning": {"enabled": False}}
+
+    def __init__(self, key: Secret, *, model: str, **kwargs: Any):
+        super().__init__(key, model=check_free_model(model), **kwargs)
+
+    @classmethod
+    def from_env(cls, **kwargs: Any) -> "OpenRouterClassifier":
+        key = _required_key(
+            Secret((os.environ.get(OPENROUTER_KEY_ENV) or "").strip()),
+            OPENROUTER_KEY_ENV)
+        model = (os.environ.get(OPENROUTER_MODEL_ENV) or "").strip()
+        if not model:
+            raise RuntimeError(
+                f"{OPENROUTER_MODEL_ENV} is not set. {MODE_ENV}=openrouter needs "
+                f"the id of a free model, 'vendor/model:free'. There is no default.")
+        return cls(key, model=model, **kwargs)
+
+    def _is_about_the_item(self, status: int, error: Any) -> bool:
+        """A 403 is a spent budget, or a content filter that declined the text.
+        OpenRouter tells them apart in the metadata, and only the second is
+        about the headline."""
+        if status == 403:
+            about = self._metadata(error)
+            return (about.get("error_type") in ("content_policy_violation", "refusal")
+                    or "reasons" in about or "patterns" in about)
+        return super()._is_about_the_item(status, error)
+
+    @staticmethod
+    def _metadata(error: Any) -> Dict[str, Any]:
+        found = error.get("metadata") if isinstance(error, dict) else None
+        return found if isinstance(found, dict) else {}
+
+    def _detail(self, error: Any) -> str:
+        """The message, and what the model's host said: the message alone is
+        often only "Provider returned error"."""
+        raw = self._metadata(error).get("raw")
+        said = f" ({' '.join(self._key.scrub(raw).split())[:200]})" if isinstance(raw, str) else ""
+        return super()._detail(error) + said
+
+
+CLASSIFIERS = {c.mode: c for c in (GroqClassifier, OpenRouterClassifier)}
 
 
 def _warn(message: str) -> None:

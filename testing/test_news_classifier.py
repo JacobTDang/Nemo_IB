@@ -338,13 +338,21 @@ def test_off_is_the_one_way_to_switch_the_classifier_off(monkeypatch, value):
     assert clf.classifier_mode() == "off"
 
 
-@pytest.mark.parametrize("value", ["none", "false", "no", "0", "disabled", "groq,off", "gorq"])
+@pytest.mark.parametrize("value", ["openrouter", "OpenRouter", " openrouter "])
+def test_openrouter_is_a_mode_of_its_own(monkeypatch, value):
+    monkeypatch.setenv("NEWS_CLASSIFIER", value)
+    assert clf.classifier_mode() == "openrouter"
+
+
+@pytest.mark.parametrize("value", ["none", "false", "no", "0", "disabled", "groq,off", "gorq",
+                                   "open-router"])
 def test_any_other_value_is_refused_naming_the_setting_and_the_choices(monkeypatch, value):
     monkeypatch.setenv("NEWS_CLASSIFIER", value)
     with pytest.raises(RuntimeError) as raised:
         clf.classifier_mode()
     message = str(raised.value)
-    assert "NEWS_CLASSIFIER" in message and "groq" in message and "off" in message
+    assert "NEWS_CLASSIFIER" in message
+    assert all(f"'{mode}'" in message for mode in ("groq", "openrouter", "off"))
     assert repr(value) in message
 
 

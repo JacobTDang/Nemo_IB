@@ -966,19 +966,23 @@ services:
   #   docker compose --env-file ../.env logs --tail 50 news-recorder
   #
   # The keys are the ones it reads: SEC_EMAIL and NAME for EDGAR (no other
-  # source sends them), FINNHUB_API_KEY for Finnhub, GROQ_API_KEY for the
-  # impact labels, and the ops webhook for the cards. It refuses to start if
-  # SEC_EMAIL, FINNHUB_API_KEY, GROQ_API_KEY (unless NEWS_CLASSIFIER is off) or
-  # the webhook is empty.
+  # source sends them), FINNHUB_API_KEY for Finnhub, the key of the service
+  # that writes the impact labels, and the ops webhook for the cards. It
+  # refuses to start if SEC_EMAIL, FINNHUB_API_KEY, the webhook or what the
+  # classifier needs is empty.
   #
-  # NEWS_CLASSIFIER=off records headlines and writes no label, and then
-  # GROQ_API_KEY is not needed. It is the only way to run without the key: a
-  # missing key never switches the classifier off, and any value other than
-  # `groq` (the default) or `off` refuses to start. news-api reads the same
-  # setting and reports it, so recreate both after a change.
+  # NEWS_CLASSIFIER is the classifier, and any other value refuses to start:
+  #   groq        the default; needs GROQ_API_KEY
+  #   openrouter  needs OPENROUTER_API_KEY and NEWS_OPENROUTER_MODEL, the id of
+  #               a free model. An id that does not end in :free refuses to
+  #               start, and there is no default model.
+  #   off         records headlines and writes no label; needs neither key
+  # `off` is the only way to run without a key: a missing key never switches the
+  # classifier off, and one service never stands in for the other. news-api
+  # reads the same setting and reports it, so recreate both after a change.
   #
-  # The classifier posts to #ops on the third refusal in a row from Groq (a
-  # bad key, a spent quota, an outage) and again when it works. During a
+  # The classifier posts to #ops on the third refusal in a row (a bad key, a
+  # spent quota, an outage) and again when it works. During a
   # refusal it writes no label and the items stay queued.
   #
   # `news.db` sits on research-data beside `pit.db`, and research-backup
@@ -1011,6 +1015,8 @@ services:
       NAME: ${NAME:-}
       FINNHUB_API_KEY: ${FINNHUB_API_KEY:-}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      NEWS_OPENROUTER_MODEL: ${NEWS_OPENROUTER_MODEL:-}
       NEWS_CLASSIFIER: ${NEWS_CLASSIFIER:-groq}
       NEMO_DISCORD_OPS_WEBHOOK_URL: ${NEMO_DISCORD_OPS_WEBHOOK_URL:-}
     volumes:
@@ -1038,10 +1044,10 @@ services:
   # three intervals, so an unhealthy container here means the record has a hole
   # right now. It does not restart on its own; the recorder does the recording.
   #
-  # Every answer from an endpoint carries `classifier`, `groq` or `off`, from
-  # NEWS_CLASSIFIER, the same setting the recorder reads. `off` means no label is
-  # written, so an empty /news/labels is not quiet news. It refuses to start on
-  # any other value.
+  # Every answer from an endpoint carries `classifier`, `groq`, `openrouter` or
+  # `off`, from NEWS_CLASSIFIER, the same setting the recorder reads. `off` means
+  # no label is written, so an empty /news/labels is not quiet news. It refuses
+  # to start on any other value. It calls no model and holds no model key.
   #
   # news-recorder starts first so the file exists. The API refuses to start
   # without it and `restart: unless-stopped` retries, so the order is a

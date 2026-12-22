@@ -1060,10 +1060,86 @@ def test_the_queue_is_labelled_again_when_groq_accepts_requests_again(store):
     assert len(post.cards) == 2 and "labelling again" in post.cards[1]
 
 
+# ------------------------------------------------------ a service with a daily quota
+
+def test_a_refusal_that_names_a_longer_wait_is_waited_out(store):
+    store.record([item(1)], recorded_at=T0)
+    stub = StubClassifier(clf.ProviderError("HTTP 429", wait_s=60.0))
+    stop = FakeStop(loops=6)
+    classify_loop(store, stub, stop, Poster())
+    assert stop.delays == [60.0, 60.0, 60.0, 60.0, 80.0, 160.0], "the longer of the two"
+
+
+def test_no_service_can_ask_for_more_than_five_minutes(store):
+    """The daily quota resets hours later. The loop still asks every five minutes."""
+    store.record([item(1)], recorded_at=T0)
+    stub = StubClassifier(clf.ProviderError("HTTP 429", wait_s=40_000.0))
+    stop = FakeStop(loops=2)
+    classify_loop(store, stub, stop, Poster())
+    assert stop.delays == [300.0, 300.0]
+
+
+class CappedClassifier(StubClassifier):
+    backlog_per_day = 2
+
+
+def test_the_backlog_stops_at_its_daily_share_and_fresh_items_still_go(store, capsys):
+    """21,000 old items would spend the whole daily quota on labels that no
+    reader sees, and every fresh headline after that would get none."""
+    sim = Sim(LATE)
+    store.record([item(n) for n in (1, 2, 3, 4)], recorded_at=T0)
+
+    def on_call(call):
+        sim.advance(LABEL_S)
+        if call == 2:
+            store.record([item(9)], recorded_at=sim.t)
+
+    stub = CappedClassifier(on_call=on_call)
+    classify_loop(store, stub, FakeStop(loops=3), Poster(), now=sim)
+    assert stub.seen == ["Headline 1", "Headline 2", "Headline 9"]
+    assert [i["headline"] for i in store.unlabelled(5)] == ["Headline 3", "Headline 4"], \
+        "held, not dropped"
+    said = [line for line in capsys.readouterr().err.splitlines() if "held" in line]
+    assert len(said) == 1, "once, and not at every idle turn"
+    assert "2 items" in said[0] and "00:00 UTC" in said[0]
+
+
+def test_the_backlog_goes_on_when_the_utc_day_changes(store):
+    sim = Sim(LATE)
+    store.record([item(n) for n in (1, 2, 3)], recorded_at=T0)
+
+    class Overnight(FakeStop):
+        def wait(self, timeout=None):
+            sim.t = LATE + timedelta(days=1)
+            return super().wait(timeout)
+
+    stub = CappedClassifier()
+    classify_loop(store, stub, Overnight(loops=2), Poster(), now=sim)
+    assert stub.seen == ["Headline 1", "Headline 2", "Headline 3"]
+
+
+def test_a_restart_does_not_give_the_backlog_a_second_share(store):
+    store.record([item(n) for n in (1, 2, 3, 4)], recorded_at=T0)
+    first, second = CappedClassifier(), CappedClassifier()
+    classify_loop(store, first, FakeStop(loops=1), Poster(), now=Sim(LATE))
+    classify_loop(store, second, FakeStop(loops=1), Poster(), now=Sim(LATE))
+    assert first.seen == ["Headline 1", "Headline 2"] and second.seen == []
+
+
+def test_groq_has_no_daily_share_for_the_backlog():
+    assert clf.GroqClassifier.backlog_per_day is None
+
+
+def test_openrouter_keeps_most_of_the_thousand_requests_a_day_for_fresh_items():
+    assert clf.OpenRouterClassifier.backlog_per_day == 300
+
+
 def test_run_starts_the_classifier_beside_the_sources(store):
     store.record([item(1)], recorded_at=T0)
-    stub = StubClassifier()
-    stop = FakeStop(loops=3)
+    # The label ends the run. A count of turns would let the source's thread use
+    # them all before the classifier's thread has started.
+    stop = FakeStop(loops=10 ** 6)
+    stub = StubClassifier(on_call=lambda call: stop.set())
     code = recorder.run(store, [source_returning([], name="a")], Poster(),
                         stop=stop, now=Clock(T0 + timedelta(seconds=30)),
                         classifier=stub)
@@ -1094,6 +1170,41 @@ def test_main_starts_the_classifier_when_the_setting_says_groq(env, monkeypatch)
                         lambda store, sources, post, **kw: seen.update(kw) or 0)
     assert recorder.main([]) == 0
     assert seen["classifier"].name.startswith("groq:")
+
+
+@pytest.fixture
+def openrouter_env(env, monkeypatch):
+    monkeypatch.setenv("NEWS_CLASSIFIER", "openrouter")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-test-1234567890")
+    monkeypatch.setenv("NEWS_OPENROUTER_MODEL", "vendor/model-1:free")
+    monkeypatch.delenv("GROQ_API_KEY")
+
+
+def test_main_starts_openrouter_without_a_groq_key(openrouter_env, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(recorder, "run",
+                        lambda store, sources, post, **kw: seen.update(kw) or 0)
+    assert recorder.main([]) == 0
+    assert seen["classifier"].name == "openrouter:vendor/model-1:free"
+
+
+def test_main_refuses_to_start_with_a_model_that_is_not_free(
+        openrouter_env, monkeypatch, capsys):
+    monkeypatch.setenv("NEWS_OPENROUTER_MODEL", "vendor/model-1")
+    monkeypatch.setattr(recorder, "run", lambda *a, **k: pytest.fail("it started"))
+    assert recorder.main([]) == 2
+    err = capsys.readouterr().err
+    assert "NEWS_OPENROUTER_MODEL" in err and ":free" in err
+
+
+@pytest.mark.parametrize("name", ["OPENROUTER_API_KEY", "NEWS_OPENROUTER_MODEL"])
+def test_main_refuses_openrouter_without_a_setting_and_never_uses_groq_instead(
+        openrouter_env, monkeypatch, capsys, name):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_key_1234567890")
+    monkeypatch.delenv(name)
+    monkeypatch.setattr(recorder, "run", lambda *a, **k: pytest.fail("it started"))
+    assert recorder.main([]) == 2
+    assert name in capsys.readouterr().err
 
 
 def test_groq_without_a_key_still_refuses_to_start_when_the_setting_says_groq(
