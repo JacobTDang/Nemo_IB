@@ -1136,7 +1136,8 @@ refuses an answer with a `classifier` that it does not know.
 When you switch the classifier on after a long time with it off, the recorder
 labels the whole backlog, and those labels are not live: each is made more than
 ten minutes after its item was recorded. Groq gets the backlog at the rate limit
-of 25 requests a minute. With OpenRouter it gets at most 300 requests a day.
+of 25 requests a minute. With OpenRouter it gets at most 300 requests a day,
+and shares them with `gdelt`.
 
 **OpenRouter.** The model id must end in `:free`, or the recorder refuses to
 start. There is no default model. An alias (`~vendor/model-latest:free`), a router
@@ -1149,7 +1150,7 @@ account's own, so these limits are for everything that uses the account
 | Limit | OpenRouter allows | The recorder uses |
 |---|---|---|
 | Requests a minute | 20 | at most 12 |
-| Requests a UTC day | 1,000 (50 when less than 10 credits were ever bought) | at most 850, second attempts and failed requests included; at most 300 of them for the backlog |
+| Requests a UTC day | 1,000 (50 when less than 10 credits were ever bought) | at most 850, second attempts and failed requests included; at most 300 of them for the backlog and `gdelt` together |
 
 Measured on 2026-12-15 to 2026-12-21, with each version of an item counted once:
 300 to 420 new items on a weekday, 38 and 56 on the two days of the weekend, and
@@ -1162,7 +1163,8 @@ so 8 of the 20 stay free for it. The items of that week, replayed at 12 a minute
 2 seconds a request, waited 80 seconds for a label at most, with the backlog busy too.
 
 Why 850 a day: 150 of the 1,000 stay free, 100 for the trading agent (it uses about 20
-on a usual day) and 50 for anything else on the account. Of the 850, new items always have at least 550:
+on a usual day) and 50 for anything else on the account. Of the 850, new items of the four
+sources that are not optional always have at least 550:
 420 on a busy weekday and 130 second attempts. An item is asked for only when there
 is room for both of its attempts.
 
@@ -1171,8 +1173,9 @@ it, so a restart does not start the count again. When the 850 are used, it sends
 nothing until 00:00 UTC: no label is written, the log and one #ops card say so, and
 every item stays queued. Labels then go on, and a second card says so. A new item
 that waited over midnight is part of the backlog, and its label is not live.
-`gdelt` had no good poll in that week. It can bring up to 400 items in one poll, so
-the budget can run out if GDELT starts to answer.
+`gdelt` had no good poll in that week. It can bring up to 400 items in one poll, and
+38,400 in a day. Its items use the 300 requests of the backlog and never the 550. On a
+busy `gdelt` day the old backlog waits, and most `gdelt` items get no live label.
 
 To see what is left of the day (it prints no key, and it uses no request of the
 quota):
@@ -1280,18 +1283,21 @@ The kinds of failure are not the same:
 hundreds of items, which is 16 minutes of work at 25 requests a minute. So the
 thread does not go oldest first:
 
-1. Items recorded in the last ten minutes always go first, newest first. A Fed headline
+1. Items recorded in the last ten minutes go first, newest first. A Fed headline
    that arrives in the middle of a GDELT burst is labelled next, and is live.
-2. Older items, the backlog, go oldest first, when no item from the last ten
-   minutes waits.
-3. With OpenRouter the backlog gets at most 300 requests a UTC day, because the
-   daily quota is for fresh items first. The log then says once how many items are
-   held until 00:00 UTC. Fresh items are still labelled.
+2. Items of an optional source (`gdelt`) from the last ten minutes go next, newest
+   first, when no such item of another source waits.
+3. Older items of all sources, the backlog, go oldest first, when no item from the
+   last ten minutes waits.
+4. With OpenRouter the backlog and the optional source together get at most 300
+   requests a UTC day, because the daily quota is for fresh items of the other
+   sources first. The log then says once how many items are held until 00:00 UTC.
+   Fresh items of the other sources are still labelled.
 
 The first start on a database that was recorded before the classifier existed
 labels that whole backlog, and none of those labels is live. The thread keeps
-the items to label in memory, each as its id, its headline and its time, never
-its body. It reads only new ones after the first pass. It is the only writer of
+the items to label in memory, each as its id, its source, its headline and its
+time, never its body. It reads only new ones after the first pass. It is the only writer of
 labels and commits one label per transaction, so label ids grow in commit order.
 
 The thread prints `classifier: queue depth N` to the log at the start and then

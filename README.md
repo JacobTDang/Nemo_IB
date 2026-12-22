@@ -655,10 +655,10 @@ any other model, and it has no default model. OpenRouter lets one account make 2
 requests a minute to free models. The daily limit is 1,000 requests, or 50 when
 the account has bought less than 10 credits. All programs that use the account
 share these limits. Therefore the recorder sends at most 12 requests a minute and
-850 a day. Second attempts are in these numbers. Old items get at most 300 of the
-850. An old item is one that has waited for more than ten minutes. When the
-requests of the day are used, the recorder posts to the #ops channel and writes no
-label until 00:00 UTC. The items stay in the queue.
+850 a day. Second attempts are in these numbers. Old items and `gdelt` items
+together get at most 300 of the 850. An old item is one that has waited for more
+than ten minutes. When the requests of the day are used, the recorder posts to the
+#ops channel and writes no label until 00:00 UTC. The items stay in the queue.
 
 The recorder labels every new headline. The classifier reads the headline
 and returns an impact and the markets that the headline can move. A bad reply is
@@ -668,8 +668,9 @@ request (a bad key, a quota, an outage), the recorder writes no label, keeps the
 item queued, waits, tries again, and posts to the #ops channel after the third refusal in a
 row. Five rejected requests in a row, for example when the service removes the model,
 are a refusal too. An item that fails four times while the service answers other
-items is also `unlabelled`. Items from the last ten minutes always go first, so a
-fresh headline is not held behind a burst. The recorder logs the queue depth
+items is also `unlabelled`. Items from the last ten minutes go first, and those of
+`gdelt` come after those of the other sources. Thus a fresh headline is not held
+behind a burst. The recorder logs the queue depth
 once a minute.
 
 `news-api` serves the record on port 8817 with its own token, `NEMO_NEWS_TOKEN`.
