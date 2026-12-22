@@ -207,9 +207,17 @@ CREATE TABLE IF NOT EXISTS run_log (
     error       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_run_log_source ON run_log(source, ended_at);
+
+CREATE TABLE IF NOT EXISTS classifier_request (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    requested_at  TEXT NOT NULL,
+    backlog       INTEGER NOT NULL CHECK (backlog IN (0, 1))
+);
+CREATE INDEX IF NOT EXISTS idx_classifier_request_at
+    ON classifier_request(requested_at, backlog);
 """
 
-_TABLES = ("news_item", "news_label", "run_log")
+_TABLES = ("news_item", "news_label", "run_log", "classifier_request")
 
 
 def _append_only_triggers() -> str:
@@ -372,6 +380,13 @@ class NewsStore:
                 (source, iso_utc(started_at), iso_utc(ended_at), items, error))
             return cursor.lastrowid
 
+    def log_request(self, requested_at: Moment, *, backlog: bool) -> None:
+        """Count one request to a classifier service that has a daily budget."""
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO classifier_request (requested_at, backlog) "
+                "VALUES (?, ?)", (iso_utc(requested_at), int(backlog)))
+
     # ---------------------------------------------------------------- reads
 
     def items(self, start: Moment, end: Moment, known_at: Moment, *,
@@ -530,6 +545,16 @@ class NewsStore:
             rows = conn.execute(self.UNLABELLED_SQL, (after_id, limit)).fetchall()
         return [{"id": row["id"], "headline": row["headline"],
                  "recorded_at": row["recorded_at"]} for row in rows]
+
+    def requests_on(self, day: str) -> Tuple[int, int]:
+        """The requests counted on the UTC `day` (YYYY-MM-DD): all of them, and
+        those for items past the live window."""
+        with self._read() as conn:
+            total, backlog = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(backlog), 0) FROM classifier_request "
+                "WHERE requested_at BETWEEN ? AND ?",
+                (f"{day}T00", f"{day}T24")).fetchone()
+        return total, backlog
 
     def labels_after(self, label_id: int, require: Mapping[str, float], *,
                      since: Moment, now: Optional[Moment] = None,

@@ -562,6 +562,7 @@ class StubClassifier:
     """
 
     name, version = "groq:stub", "v-test"
+    requests_per_day = backlog_per_day = None
 
     def __init__(self, answer=None, on_call=None):
         self.answer = answer or clf.Classification("high", ["MNQ"])
@@ -727,28 +728,136 @@ def test_a_fresh_headline_behind_a_gdelt_burst_is_labelled_next_and_is_live(stor
     assert live_burst >= 200, "inside the window the burst is labelled live as well"
 
 
-def test_a_backlog_item_is_labelled_every_fifth_label_while_fresh_ones_keep_coming(store):
-    """Three fresh items land for each label written, so the live window is
-    never empty. The backlog must still move, one label in five."""
+def test_fresh_items_always_go_before_the_backlog(store):
+    """A label on an old item is not live, so it can wait for a quiet moment."""
     sim = Sim(LATE)
+    store.record([item(n) for n in (1, 2)], recorded_at=T0)
+    store.record([item(n) for n in range(100, 110)], recorded_at=LATE)
+    stub = StubClassifier(on_call=lambda call: sim.advance(LABEL_S))
+    classify_loop(store, stub, FakeStop(loops=1), Poster(), now=sim)
+    assert stub.seen == [f"Headline {n}" for n in range(109, 99, -1)] + [
+        "Headline 1", "Headline 2"], "fresh newest first, then the backlog oldest first"
+
+
+class SimStop(FakeStop):
+    """A stop event on a clock: `wait` moves it, and the end of the span sets it."""
+
+    def __init__(self, sim, hours, on_wait=lambda: None):
+        super().__init__(loops=10 ** 9)
+        self.sim, self.end, self.on_wait = sim, sim.t + timedelta(hours=hours), on_wait
+
+    def is_set(self):
+        return self._set or self.sim.t >= self.end
+
+    def wait(self, timeout=None):
+        self.sim.advance(timeout)
+        self.on_wait()
+        return self.is_set()
+
+
+class FreshEveryMinute:
+    """One fresh headline a minute, recorded when the clock passes its minute."""
+
+    def __init__(self, store, sim):
+        self.store, self.sim, self.next, self.n = store, sim, sim.t, 0
+
+    def __call__(self):
+        while self.next <= self.sim.t:
+            self.n += 1
+            self.store.record([RawItem(source="finnhub_general", source_id=f"f{self.n}",
+                                       headline=f"Fresh {self.n}", url="u")],
+                              recorded_at=self.next)
+            self.next += timedelta(minutes=1)
+
+
+def six_hours(store, answer_for):
+    """The review's simulation: 50 old items, one fresh one a minute, 6 hours.
+    `answer_for(headline)` is a Classification or an exception."""
+    sim = Sim(LATE)
+    store.record([item(n) for n in range(1, 51)], recorded_at=T0)
+    arrive = FreshEveryMinute(store, sim)
+    arrive()
+
+    class Stub(StubClassifier):
+        def classify(self, headline):
+            sim.advance(LABEL_S)
+            arrive()
+            self.seen.append(headline)
+            answer = answer_for(headline)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+    stub, post = Stub(), Poster()
+    classify_loop(store, stub, SimStop(sim, 6, arrive), post, now=sim)
+    rows = store.items(T0, sim.t, sim.t, require={}, live_only=False)
+    fresh = [r for r in rows if r["headline"].startswith("Fresh")]
+    live = sum(1 for r in fresh if r["label"] and r["label"]["live"])
+    by_headline = {r["headline"]: r["label"] for r in rows}
+    return stub, live, len(fresh), by_headline, post
+
+
+def test_one_old_item_that_always_fails_does_not_starve_the_fresh_ones(store):
+    """It was asked for again and again, and 5 of 361 fresh items got a label."""
+    low = clf.Classification("low", [])
+    stub, live, fresh, labels, _ = six_hours(store, lambda h: clf.ProviderError(
+        "HTTP 502", suspect_item=True) if h == "Headline 1" else low)
+    assert fresh >= 360 and live >= fresh - 1
+    assert recorder.GIVE_UP_AFTER == 4 <= stub.seen.count("Headline 1") < 25
+    assert labels["Headline 1"]["impact"] == "unlabelled"
+    assert "HTTP 502" in labels["Headline 1"]["error"]
+    assert all(labels[f"Headline {n}"]["impact"] == "low" for n in range(2, 51))
+
+
+def test_a_fresh_item_that_always_fails_does_not_hold_back_the_other_fresh_ones(store):
     store.record([item(n) for n in (1, 2, 3)], recorded_at=T0)
-    stop = FakeStop(loops=10 ** 6)
-    arrivals = iter(range(100, 10 ** 4))
+    stub = StubClassifier()
+    stub.answer = lambda call: (clf.ProviderError("HTTP 502", suspect_item=True)
+                                if stub.seen[-1] == "Headline 3"
+                                else clf.Classification("low", []))
+    classify_loop(store, stub, FakeStop(loops=2), Poster(),
+                  now=Clock(T0 + timedelta(seconds=30)))
+    assert stub.seen == ["Headline 3", "Headline 2", "Headline 1", "Headline 3"]
 
-    def on_call(call):
-        sim.advance(LABEL_S)
-        store.record([item(next(arrivals)) for _ in range(3)], recorded_at=sim.t)
-        if call >= 15:
-            stop.set()
 
-    stub = StubClassifier(on_call=on_call)
-    classify_loop(store, stub, stop, Poster(), now=sim)
-    gap = recorder.BACKLOG_EVERY + 1
-    old = [i for i, h in enumerate(stub.seen) if h in {"Headline 1", "Headline 2", "Headline 3"}]
-    assert old == [0, gap, 2 * gap]
-    assert [stub.seen[i] for i in old] == ["Headline 1", "Headline 2", "Headline 3"], \
-        "the backlog itself goes oldest first"
-    assert stub.seen[1] == "Headline 102", "and the fresh ones go newest first"
+def test_a_fresh_item_that_failed_once_is_asked_for_again_before_the_backlog(store):
+    """Behind the backlog it would wait out its ten minutes. With one request in
+    five failing, that cost a day 77 of its 420 live labels."""
+    store.record([item(n) for n in (1, 2, 3)], recorded_at=T0)
+    store.record([item(9)], recorded_at=LATE)
+    stub = StubClassifier(lambda call: clf.ProviderError("HTTP 502", suspect_item=True)
+                          if call == 1 else clf.Classification("low", []))
+    classify_loop(store, stub, FakeStop(loops=2), Poster())
+    assert stub.seen == ["Headline 9", "Headline 9", "Headline 1", "Headline 2",
+                         "Headline 3"]
+
+
+def test_an_outage_never_gives_an_item_up_however_long_it_is(store):
+    """No other item was answered in between, so nothing says it is the item."""
+    store.record([item(1), item(2)], recorded_at=T0)
+    stub = StubClassifier(clf.ProviderError("HTTP 502", suspect_item=True))
+    classify_loop(store, stub, FakeStop(loops=60), Poster())
+    assert len(stub.seen) == 60 and label_rows(store) == []
+
+
+def test_an_outage_after_one_failure_of_the_item_does_not_give_it_up(store):
+    """The service answered between its first failure and its second, and never
+    after that: this is one strike more, however often the outage fails it."""
+    store.record([item(1), item(2)], recorded_at=T0)
+    stub = StubClassifier(lambda call: clf.Classification("low", []) if call == 2
+                          else clf.ProviderError("HTTP 502", suspect_item=True))
+    classify_loop(store, stub, FakeStop(loops=40), Poster())
+    assert stub.seen.count("Headline 1") == 40
+    assert [i["headline"] for i in store.unlabelled(9)] == ["Headline 1"]
+
+
+def test_a_quota_or_a_key_is_never_blamed_on_an_item(store):
+    """A free model that is busy answers 429 now and then, between good answers."""
+    low = clf.Classification("low", [])
+    stub, live, fresh, labels, _ = six_hours(store, lambda h: clf.ProviderError(
+        "HTTP 429") if h == "Headline 1" else low)
+    assert stub.seen.count("Headline 1") > recorder.GIVE_UP_AFTER
+    assert labels["Headline 1"] is None and live >= fresh - 1
 
 
 def test_a_refused_item_does_not_hold_back_a_fresh_one(store):
@@ -926,7 +1035,7 @@ def test_every_call_refused_with_401_writes_no_label_and_posts_one_card(store):
     assert len(post.cards) == 1, "one card when it starts, not one per attempt"
     assert "cannot label" in post.cards[0] and "401" in post.cards[0]
     assert [i["headline"] for i in store.unlabelled(5)] == ["Headline 1", "Headline 2"]
-    assert set(stub.seen) == {"Headline 1"}, "it keeps trying the oldest, not skipping it"
+    assert stub.seen == ["Headline 1", "Headline 2"] * 3, "in turn, and none is given up"
 
 
 def test_the_card_comes_with_the_third_refusal_in_a_row_not_before(store):
@@ -1060,10 +1169,214 @@ def test_the_queue_is_labelled_again_when_groq_accepts_requests_again(store):
     assert len(post.cards) == 2 and "labelling again" in post.cards[1]
 
 
+def openrouter_failing(error, fails):
+    """A real OpenRouterClassifier over a stub transport that raises `error` for
+    each headline that `fails` picks, and labels the others."""
+    import httpx
+
+    asked = []
+
+    def handler(request):
+        content = json.loads(request.content)["messages"][1]["content"]
+        headline = content.removeprefix("HEADLINE: ").split("\n")[0]
+        asked.append(headline)
+        if fails(headline):
+            raise error
+        label = json.dumps({"impact": "low", "markets": []})
+        return httpx.Response(200, json={"choices": [{"message": {"content": label}}]})
+
+    client = clf.OpenRouterClassifier(
+        clf.Secret("sk-or-v1-test-key"), model="vendor/model:free",
+        limiter=OpenLimiter(), transport=httpx.MockTransport(handler))
+    return client, asked
+
+
+def connection_errors():
+    import httpx
+
+    return [httpx.RemoteProtocolError("Server disconnected without sending a response."),
+            httpx.ReadError("reset"), httpx.ReadTimeout("slow")]
+
+
+@pytest.mark.parametrize("error", connection_errors(), ids=lambda e: type(e).__name__)
+def test_an_old_item_that_always_drops_the_connection_or_times_out_is_ended(store, error):
+    """It was never ended: 250 requests and 98 cards in one simulated day."""
+    store.record([item(n) for n in range(1, 10)], recorded_at=T0)
+    client, asked = openrouter_failing(error, lambda h: h == "Headline 1")
+    sim = Sim(LATE)
+    arrive = FreshEveryMinute(store, sim)
+    classify_loop(store, client, SimStop(sim, 2, arrive), Poster(), now=sim)
+    assert recorder.GIVE_UP_AFTER <= asked.count("Headline 1") < 25
+    rows = store.items(T0, sim.t, sim.t, require={}, live_only=False)
+    [ended] = [r["label"] for r in rows if r["label"]
+               and r["label"]["impact"] == "unlabelled"]
+    assert type(error).__name__ in ended["error"]
+    assert [r["label"] for r in rows if r["headline"] == "Headline 1"] == [ended]
+
+
+@pytest.mark.parametrize("error", connection_errors(), ids=lambda e: type(e).__name__)
+def test_an_outage_that_drops_every_connection_ends_no_item(store, error):
+    store.record([item(1), item(2)], recorded_at=T0)
+    client, asked = openrouter_failing(error, lambda h: True)
+    classify_loop(store, client, FakeStop(loops=60), Poster())
+    assert len(asked) == 60 and label_rows(store) == []
+
+
+# ------------------------------------------------------ a service with a daily quota
+
+def test_a_refusal_that_names_a_longer_wait_is_waited_out(store):
+    store.record([item(1)], recorded_at=T0)
+    stub = StubClassifier(clf.ProviderError("HTTP 429", wait_s=60.0))
+    stop = FakeStop(loops=6)
+    classify_loop(store, stub, stop, Poster())
+    assert stop.delays == [60.0, 60.0, 60.0, 60.0, 80.0, 160.0], "the longer of the two"
+
+
+def test_no_service_can_ask_for_more_than_five_minutes(store):
+    """The daily quota resets hours later. The loop still asks every five minutes."""
+    store.record([item(1)], recorded_at=T0)
+    stub = StubClassifier(clf.ProviderError("HTTP 429", wait_s=40_000.0))
+    stop = FakeStop(loops=2)
+    classify_loop(store, stub, stop, Poster())
+    assert stop.delays == [300.0, 300.0]
+
+
+class Budgeted(StubClassifier):
+    requests_per_day, backlog_per_day = 100, 4
+
+
+def test_the_backlog_stops_at_its_daily_share_and_fresh_items_still_go(store, capsys):
+    """21,000 old items would spend the whole daily quota on labels that no
+    reader sees, and every fresh headline after that would get none."""
+    sim = Sim(LATE)
+    store.record([item(n) for n in range(1, 8)], recorded_at=T0)
+
+    def on_call(call):
+        sim.advance(LABEL_S)
+        if call == 3:
+            store.record([item(n) for n in range(100, 107)], recorded_at=sim.t)
+
+    stub = Budgeted(on_call=on_call)
+    classify_loop(store, stub, FakeStop(loops=3), Poster(), now=sim)
+    assert stub.seen[:3] == ["Headline 1", "Headline 2", "Headline 3"], \
+        "a fourth could need two requests, and one is left"
+    assert stub.seen[3:] == [f"Headline {n}" for n in range(106, 99, -1)], \
+        "a spent share does not stop one fresh item, or seven"
+    assert [i["headline"] for i in store.unlabelled(9)] == [
+        f"Headline {n}" for n in range(4, 8)], "held, not dropped"
+    said = [line for line in capsys.readouterr().err.splitlines() if "held" in line]
+    assert len(said) == 1, "once, and not at every idle turn"
+    assert "4 items" in said[0] and "00:00 UTC" in said[0]
+
+
+def test_the_backlog_goes_on_when_the_utc_day_changes(store):
+    sim = Sim(LATE)
+    store.record([item(n) for n in range(1, 6)], recorded_at=T0)
+
+    class Overnight(FakeStop):
+        def wait(self, timeout=None):
+            sim.t += timedelta(days=1)
+            return super().wait(timeout)
+
+    stub = Budgeted()
+    classify_loop(store, stub, Overnight(loops=2), Poster(), now=sim)
+    assert stub.seen == [f"Headline {n}" for n in range(1, 6)]
+
+
+def test_a_restart_does_not_give_the_backlog_a_second_share(store):
+    store.record([item(n) for n in range(1, 8)], recorded_at=T0)
+    first, second = Budgeted(), Budgeted()
+    classify_loop(store, first, FakeStop(loops=1), Poster(), now=Sim(LATE))
+    classify_loop(store, second, FakeStop(loops=1), Poster(), now=Sim(LATE))
+    assert len(first.seen) == 3 and second.seen == []
+
+
+def test_the_requests_of_fresh_items_do_not_use_up_the_backlogs_share(store):
+    store.record([item(n) for n in range(1, 4)], recorded_at=T0)
+    store.record([item(n) for n in range(100, 110)], recorded_at=LATE)
+    first, second = Budgeted(), Budgeted()
+    classify_loop(store, first, FakeStop(loops=1), Poster(), now=Sim(LATE))
+    assert len(first.seen) == 13
+    assert store.requests_on("2026-12-15") == (13, 3)
+
+
+def test_a_day_of_bad_replies_stays_inside_the_request_budget(store):
+    """The review's day: 420 fresh items and 1,000 old ones, and no reply is
+    usable. It made 1,440 requests when only labels were counted."""
+    midnight = datetime(2026, 12, 16, tzinfo=timezone.utc)
+    sim = Sim(midnight)
+    store.record([RawItem(source="gdelt", source_id=f"o{n}", headline=f"Old {n}", url="u")
+                  for n in range(1000)], recorded_at=T0)
+    fresh = iter(range(420))
+
+    def arrive():
+        while (n := arrive.n) < 420 and midnight + timedelta(seconds=200 * n) <= sim.t:
+            arrive.n = next(fresh) + 1
+            store.record([RawItem(source="gdelt", source_id=f"n{n}", headline=f"New {n}",
+                                  url="u")], recorded_at=sim.t)
+
+    arrive.n = 0
+    arrive()
+
+    class Bad(StubClassifier):
+        requests_per_day = clf.OpenRouterClassifier.requests_per_day
+        backlog_per_day = clf.OpenRouterClassifier.backlog_per_day
+
+    stub = Bad(clf.ClassifierError("empty"), on_call=lambda call: (sim.advance(4), arrive()))
+    post = Poster()
+    classify_loop(store, stub, SimStop(sim, 23.9, arrive), post, now=sim, idle_s=120.0)
+    assert arrive.n == 420
+    assert len(stub.seen) == 850, "every request counts, a second attempt too"
+    assert sum(h.startswith("Old") for h in stub.seen) == 300
+    assert len(post.cards) == 1 and "850" in post.cards[0] and "00:00 UTC" in post.cards[0]
+
+
+def test_a_spent_budget_stops_loudly_drops_nothing_and_resumes_after_midnight(store, capsys):
+    class Tiny(StubClassifier):
+        requests_per_day, backlog_per_day = 4, 4
+
+    sim = Sim(datetime(2026, 12, 15, 23, 50, tzinfo=timezone.utc))
+    store.record([item(n) for n in range(1, 6)], recorded_at=sim.t)
+    stub, post = Tiny(), Poster()
+    classify_loop(store, stub, SimStop(sim, 9 / 60), post, now=sim)
+    assert len(stub.seen) == 3 and len(store.unlabelled(9)) == 2
+    assert len(post.cards) == 1 and "00:00 UTC" in post.cards[0]
+    assert "4 requests" in capsys.readouterr().err
+
+    again = Tiny()
+    classify_loop(store, again, SimStop(sim, 1), post, now=sim)
+    assert sorted(stub.seen + again.seen) == [f"Headline {n}" for n in range(1, 6)]
+    assert "labelling again" in post.cards[-1]
+
+
+def test_a_refused_request_is_counted_too(store):
+    store.record([item(1)], recorded_at=T0)
+    stub = Budgeted(clf.ProviderError("HTTP 503"))
+    classify_loop(store, stub, FakeStop(loops=2), Poster())
+    assert store.requests_on("2026-12-15") == (2, 2)
+
+
+def test_groq_has_no_daily_budget_and_writes_no_request_rows(store):
+    assert clf.GroqClassifier.requests_per_day is clf.GroqClassifier.backlog_per_day is None
+    store.record([item(1)], recorded_at=T0)
+    classify_loop(store, StubClassifier(), FakeStop(loops=1), Poster())
+    assert store.requests_on("2026-12-15") == (0, 0)
+
+
+def test_the_openrouter_budget_leaves_room_for_the_trading_agent():
+    """1,000 a day for the account. 850 here leaves 150: 100 for the agent and
+    50 for a test by hand or a second program. After the
+    backlog's 300, 550 are for about 420 fresh items and their second attempts."""
+    c = clf.OpenRouterClassifier
+    assert (c.requests_per_day, c.backlog_per_day) == (850, 300)
+
+
 def test_run_starts_the_classifier_beside_the_sources(store):
     store.record([item(1)], recorded_at=T0)
-    stub = StubClassifier()
-    stop = FakeStop(loops=3)
+    # The label ends the run. A count of turns would let the source's thread use
+    # them all before the classifier's thread has started.
+    stop = FakeStop(loops=10 ** 6)
+    stub = StubClassifier(on_call=lambda call: stop.set())
     code = recorder.run(store, [source_returning([], name="a")], Poster(),
                         stop=stop, now=Clock(T0 + timedelta(seconds=30)),
                         classifier=stub)
@@ -1094,6 +1407,41 @@ def test_main_starts_the_classifier_when_the_setting_says_groq(env, monkeypatch)
                         lambda store, sources, post, **kw: seen.update(kw) or 0)
     assert recorder.main([]) == 0
     assert seen["classifier"].name.startswith("groq:")
+
+
+@pytest.fixture
+def openrouter_env(env, monkeypatch):
+    monkeypatch.setenv("NEWS_CLASSIFIER", "openrouter")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-test-1234567890")
+    monkeypatch.setenv("NEWS_OPENROUTER_MODEL", "vendor/model-1:free")
+    monkeypatch.delenv("GROQ_API_KEY")
+
+
+def test_main_starts_openrouter_without_a_groq_key(openrouter_env, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(recorder, "run",
+                        lambda store, sources, post, **kw: seen.update(kw) or 0)
+    assert recorder.main([]) == 0
+    assert seen["classifier"].name == "openrouter:vendor/model-1:free"
+
+
+def test_main_refuses_to_start_with_a_model_that_is_not_free(
+        openrouter_env, monkeypatch, capsys):
+    monkeypatch.setenv("NEWS_OPENROUTER_MODEL", "vendor/model-1")
+    monkeypatch.setattr(recorder, "run", lambda *a, **k: pytest.fail("it started"))
+    assert recorder.main([]) == 2
+    err = capsys.readouterr().err
+    assert "NEWS_OPENROUTER_MODEL" in err and ":free" in err
+
+
+@pytest.mark.parametrize("name", ["OPENROUTER_API_KEY", "NEWS_OPENROUTER_MODEL"])
+def test_main_refuses_openrouter_without_a_setting_and_never_uses_groq_instead(
+        openrouter_env, monkeypatch, capsys, name):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_key_1234567890")
+    monkeypatch.delenv(name)
+    monkeypatch.setattr(recorder, "run", lambda *a, **k: pytest.fail("it started"))
+    assert recorder.main([]) == 2
+    assert name in capsys.readouterr().err
 
 
 def test_groq_without_a_key_still_refuses_to_start_when_the_setting_says_groq(

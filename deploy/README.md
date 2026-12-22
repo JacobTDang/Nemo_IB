@@ -227,8 +227,9 @@ docker inspect nemo-sec --format '{{range .Config.Env}}{{println .}}{{end}}' | c
 docker compose --env-file ../.env run --rm --entrypoint env research-score | cut -d= -f1 | sort
 ```
 
-`OPENROUTER_API_KEY`, `GROQ_API_KEY` and the four `ALPACA_*` keys are named by no
-service in the compose file, so they now appear in neither.
+The four `ALPACA_*` keys are named by no service in the compose file, so they now
+appear in neither. `OPENROUTER_API_KEY` and `GROQ_API_KEY` are named by
+`news-recorder` and by no other service.
 
 ## Getting secrets onto the host
 
@@ -1098,33 +1099,97 @@ docker compose --env-file ../.env up -d news-recorder
 docker compose --env-file ../.env logs --tail 50 news-recorder
 ```
 
-It holds six settings and no more: `SEC_EMAIL` and `NAME` (the EDGAR
+It holds eight settings and no more: `SEC_EMAIL` and `NAME` (the EDGAR
 User-Agent; no other source sends them, and every other host gets only the
-User-Agent `Nemo news-recorder`), `FINNHUB_API_KEY`, `GROQ_API_KEY` for the
-impact labels, `NEWS_CLASSIFIER` (below), and `NEMO_DISCORD_OPS_WEBHOOK_URL` for
-its cards. It refuses to start when `SEC_EMAIL`, `FINNHUB_API_KEY`,
-`GROQ_API_KEY` (unless `NEWS_CLASSIFIER` is `off`) or the webhook is empty, and
-the log names the setting.
+User-Agent `Nemo news-recorder`), `FINNHUB_API_KEY`, `NEWS_CLASSIFIER`,
+`GROQ_API_KEY`, `OPENROUTER_API_KEY` and `NEWS_OPENROUTER_MODEL` for the impact
+labels (below), and `NEMO_DISCORD_OPS_WEBHOOK_URL` for its cards. It refuses to
+start when `SEC_EMAIL`, `FINNHUB_API_KEY`, the webhook or a setting its classifier
+needs is empty, and the log names the setting.
 `NEMO_NEWS_DB` is fixed in the compose file at `/app/data/news.db`, on the
 `research-data` volume.
 
-**Running without a Groq key.** `NEWS_CLASSIFIER` is `groq` (the default) or
-`off`. With `off` the recorder polls and stores items as usual, starts no
-classifier thread, writes no label, and needs no `GROQ_API_KEY`. It prints one
-line at start to say that the classifier is off. `off` is the only way to run
-without the key: with `groq` a missing key still refuses to start, and any other
-value refuses to start and names the setting. `news-api` reads the same setting.
-Both services get it from the same `.env` line, so recreate both after a change:
+**The classifier setting.** `NEWS_CLASSIFIER` is `groq` (the default),
+`openrouter` or `off`. Any other value refuses to start and names the setting.
+
+- `groq` needs `GROQ_API_KEY`.
+- `openrouter` needs `OPENROUTER_API_KEY` and `NEWS_OPENROUTER_MODEL` (see
+  "OpenRouter" below).
+- `off` needs no key. The recorder polls and stores items as usual, starts no
+  classifier thread, writes no label, and prints one line at start to say so.
+
+`off` is the only way to run without a key: with `groq` or `openrouter` a missing
+key refuses to start, and one service never replaces the other. `news-api` reads
+the same setting. Both services get it from the same `.env` line, so recreate
+both after a change:
 
 ```bash
-# in ../.env: NEWS_CLASSIFIER=off
+# in ../.env:
+#   NEWS_CLASSIFIER=openrouter
+#   NEWS_OPENROUTER_MODEL=nvidia/nemotron-3.5-super-vl:free
 docker compose --env-file ../.env up -d --force-recreate news-recorder news-api
 ```
 
-When you switch back to `groq` after a long time with the classifier off, the
-recorder labels the whole backlog at the rate limit of 25 requests a minute, and
-those labels are not live: each is made more than ten minutes after its item was
-recorded.
+A client of the API must know the new value before you set it. The trading agent
+refuses an answer with a `classifier` that it does not know.
+
+When you switch the classifier on after a long time with it off, the recorder
+labels the whole backlog, and those labels are not live: each is made more than
+ten minutes after its item was recorded. Groq gets the backlog at the rate limit
+of 25 requests a minute. With OpenRouter it gets at most 300 requests a day.
+
+**OpenRouter.** The model id must end in `:free`, or the recorder refuses to
+start. There is no default model. An alias (`~vendor/model-latest:free`), a router
+(`openrouter/...`) and a preset (`@preset/...`) are refused, and the request names
+one model and no fallback. The error shows the value only when it has the form of a
+model id, so a key pasted there by mistake is not in the log. The key is the
+account's own, so these limits are for everything that uses the account
+([OpenRouter: limits](https://openrouter.ai/docs/api/reference/limits)):
+
+| Limit | OpenRouter allows | The recorder uses |
+|---|---|---|
+| Requests a minute | 20 | at most 12 |
+| Requests a UTC day | 1,000 (50 when less than 10 credits were ever bought) | at most 850, second attempts and failed requests included; at most 300 of them for the backlog |
+
+Measured on 2026-12-15 to 2026-12-21, with each version of an item counted once:
+300 to 420 new items on a weekday, 38 and 56 on the two days of the weekend, and
+at most 19 in any 60 seconds. This leaves out the first start and one deploy that
+recorded the 8-K feed again.
+
+Why 12 a minute: the trading agent uses the same account, and it asks when news
+breaks, which is when the recorder is busiest. A 429 for the agent is a missed trade,
+so 8 of the 20 stay free for it. The items of that week, replayed at 12 a minute and
+2 seconds a request, waited 80 seconds for a label at most, with the backlog busy too.
+
+Why 850 a day: 150 of the 1,000 stay free, 100 for the trading agent (it uses about 20
+on a usual day) and 50 for anything else on the account. Of the 850, new items always have at least 550:
+420 on a busy weekday and 130 second attempts. An item is asked for only when there
+is room for both of its attempts.
+
+The recorder counts each request in the table `classifier_request` before it sends
+it, so a restart does not start the count again. When the 850 are used, it sends
+nothing until 00:00 UTC: no label is written, the log and one #ops card say so, and
+every item stays queued. Labels then go on, and a second card says so. A new item
+that waited over midnight is part of the backlog, and its label is not live.
+`gdelt` had no good poll in that week. It can bring up to 400 items in one poll, so
+the budget can run out if GDELT starts to answer.
+
+To see what is left of the day (it prints no key, and it uses no request of the
+quota):
+
+```bash
+docker compose --env-file ../.env exec news-recorder python -c "
+import os, httpx
+key = os.environ['OPENROUTER_API_KEY']
+data = httpx.get('https://openrouter.ai/api/v1/key',
+                 headers={'Authorization': 'Bearer ' + key}).json()['data']
+print(data['free_model_daily_requests'])"
+```
+
+A free model can be removed without notice. To test another, set
+`NEWS_OPENROUTER_MODEL` and recreate the recorder. The model must accept
+`"reasoning": {"enabled": false}`: one that must reason answers 400 to every
+request, which is five rejected requests in a row (below).
 
 **What it records.** Five sources, each polled on its own thread:
 `finnhub_general`, `rss:fed-press`, `rss:whitehouse-briefing` and `edgar_8k`
@@ -1158,45 +1223,61 @@ four requests.
 
 **Labels.** One more thread in the same process labels every item that has no
 label, from its headline alone, through Groq (`llama-3.1-8b-instant`, at most
-25 requests a minute). A label holds an impact (`high`, `medium` or `low`), the
-markets it can move (`MNQ`, `MGC` and the tickers the headline names), the model,
-and a `classifier_version`: a hash of the prompt and the model. A new prompt is a
-new version and the old labels stay.
+25 requests a minute) or OpenRouter (the model you set, at most 12). A label holds an impact (`high`, `medium` or `low`), the
+markets it can move (`MNQ`, `MGC` and the tickers the headline names), the
+service and the model (`groq:...` or `openrouter:...`), and a
+`classifier_version`: a hash of the prompt and the model. A new prompt is a new
+version and the old labels stay.
 
-Two kinds of failure, and they are not the same:
+The kinds of failure are not the same:
 
-- **A reply that does not match the schema, or a request Groq rejects** (400,
-  413, 422: Groq can answer 400 `json_validate_failed` for one headline alone)
+- **A reply that does not match the schema, or a request the service rejects** (400,
+  413, 422: Groq can answer 400 `json_validate_failed` for one headline alone, and
+  OpenRouter can answer 403 when a content filter declines one, as the HTTP status or
+  inside the body of an HTTP 200)
   is about one item. It is tried once more. After the second failure the item
-  gets the impact `unlabelled` and the error text. It is never `low`, so a
+  gets the impact `unlabelled` and the error text, and it leaves the queue: it is not
+  tried again. It is never `low`, so a
   reader that filters on impact cannot mistake a failure for quiet news.
-- **A refusal from Groq** is about the service: a bad key (401, 403), a spent
-  quota (429), an outage (5xx), a timeout or a network error. No label is
-  written, and the item stays queued. The thread waits 5 seconds, then 10, 20
-  and so on up to 5 minutes, and tries again. The third refusal in a row posts
+- **A refusal from the service** is not about the item: a bad key (401, 403), no
+  credit (402), a spent quota (429), an outage (5xx), a timeout or a network error.
+  No label is written, and the item stays queued. The thread waits 5 seconds, then
+  10, 20 and so on up to 5 minutes, and tries again. When the service asks for a
+  longer wait, the thread waits that long, up to 5 minutes. The third refusal in a row posts
   one card to #ops. The first label written after that posts one more. One or
   two refusals post nothing. A green card follows only a red one that went out.
   If this wrote `unlabelled` for each item, one wrong key would fill the table
   with rows that nothing labels again.
-- **Five rejected requests in a row** are a refusal too. When Groq removes a
+- **One item that always fails.** A 5xx, a dropped connection, a time-out or an answer
+  with no message can also be the fault of one headline. After such a failure the item
+  goes behind the others. It gets a strike when the service has answered another item
+  since its last strike. At the fourth strike it gets `unlabelled` and the error text, as
+  after two bad replies. In an outage no item is answered, so no item gets a second strike and
+  all stay queued. A bad key, a spent quota or a connection that was never made is
+  never a strike. In a partial outage, when most but not all requests fail, some healthy
+  items can also end as `unlabelled`: 142 of 2,200 in a simulation with 70% of the
+  requests failing.
+- **Five rejected requests in a row** are a refusal too. When the service removes a
   model, it answers 404 to every headline, and each 404 looks like a fault of
   its item. The thread counts the 4xx that it takes for item failures since the
-  last HTTP 200. The fifth is a refusal, with the status and Groq's reason in
-  the error, and so is each one after it, until Groq accepts a request. At most
+  last HTTP 200. The fifth is a refusal, with the status and the reason in
+  the error, and so is each one after it, until the service accepts a request. At most
   two items get `unlabelled` before it stops. To fix it, set a new model in
-  `news/classifier.py`. The items stay queued and are labelled after that.
+  `NEWS_OPENROUTER_MODEL`, or for Groq in `news/classifier.py`. The items stay
+  queued and are labelled after that.
 
 **The order.** A label made more than ten minutes after its item was recorded has
 `live` set to 0, and readers skip it unless they ask. A GDELT poll can bring
 hundreds of items, which is 16 minutes of work at 25 requests a minute. So the
 thread does not go oldest first:
 
-1. Items recorded in the last ten minutes go first, newest first. A Fed headline
+1. Items recorded in the last ten minutes always go first, newest first. A Fed headline
    that arrives in the middle of a GDELT burst is labelled next, and is live.
-2. Older items, the backlog, go oldest first, behind them.
-3. After four labels from the last ten minutes, the next one goes to the
-   backlog if it has anything. Fresh items can keep arriving for ever, and the
-   backlog must still move.
+2. Older items, the backlog, go oldest first, when no item from the last ten
+   minutes waits.
+3. With OpenRouter the backlog gets at most 300 requests a UTC day, because the
+   daily quota is for fresh items first. The log then says once how many items are
+   held until 00:00 UTC. Fresh items are still labelled.
 
 The first start on a database that was recorded before the classifier existed
 labels that whole backlog, and none of those labels is live. The thread keeps
@@ -1268,7 +1349,7 @@ request can write a headline or a label. The volume is still mounted writable.
 SQLite in WAL mode needs to write the `-shm` file to read at all, and a
 read-only mount would fail every read.
 
-**Every answer from an endpoint has `classifier`**: `groq` or `off`, from
+**Every answer from an endpoint has `classifier`**: `groq`, `openrouter` or `off`, from
 `NEWS_CLASSIFIER`, the setting the recorder reads. A 401 from the token check and
 a 404 or 405 from the router are not answers from an endpoint and carry neither
 `classifier` nor `known_at`. This top-level `classifier` is not the `classifier`
@@ -1276,7 +1357,7 @@ inside each label, which is the id of the model that wrote that label. `off` mea
 empty `/news/labels`, or a `/news` with no label on its items, as "nothing was
 labelled", never as quiet news. `/health` stays 200 with the classifier off: it
 reports the sources, and the classifier is a choice and not a fault. The API
-refuses to start when the setting is neither `groq` nor `off`.
+refuses to start when the setting is none of the three.
 
 **Every answer from an endpoint has `known_at`**: Nemo's UTC clock when the query ran. A caller
 that reads as of a time gives its own `known_at`. The API echoes it as `as_of`

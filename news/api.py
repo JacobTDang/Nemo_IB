@@ -14,8 +14,8 @@ that are optional (GDELT) do not fail it: while only they are stale it answers 2
 `degraded` with the `stale` list, and a stale source that is not optional is 503
 `stale`. A store that cannot be read is 503 `unreadable`.
 
-Every answer from an endpoint also carries `classifier`: `groq` or `off`, read from the same
-`NEWS_CLASSIFIER` setting the recorder reads. With the classifier off no label
+Every answer from an endpoint also carries `classifier`: `groq`, `openrouter` or
+`off`, read from the same `NEWS_CLASSIFIER` setting the recorder reads. With the classifier off no label
 is written, and a reader must not take an empty label feed for quiet news.
 """
 from __future__ import annotations
@@ -138,7 +138,7 @@ def create_app(store: NewsStore, *, token: Optional[str],
                clock: Callable[[], datetime] = utc_now,
                sources: Optional[Mapping[str, float]] = None,
                classifier: Optional[str] = None) -> Starlette:
-    """`classifier` is `groq` or `off`; None reads `NEWS_CLASSIFIER`."""
+    """`classifier` is `groq`, `openrouter` or `off`; None reads `NEWS_CLASSIFIER`."""
     _check_token(token)
     mode = classifier_mode() if classifier is None else parse_mode(classifier)
     if not Path(store.path).exists():

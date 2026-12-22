@@ -604,7 +604,8 @@ def test_health_and_the_label_feed_say_when_the_classifier_is_off(writer):
     assert news(http).json()["classifier"] == "off"
 
 
-@pytest.mark.parametrize("kwargs, expected", [({}, "groq"), ({"classifier": "off"}, "off")])
+@pytest.mark.parametrize("kwargs, expected", [
+    ({}, "groq"), ({"classifier": "openrouter"}, "openrouter"), ({"classifier": "off"}, "off")])
 def test_a_400_answer_carries_the_classifier(writer, kwargs, expected):
     http = serve(writer, **kwargs)
     got = http.get("/news/labels", params={"after": 0, "since": z(at(0))}, headers=AUTH)
@@ -612,7 +613,8 @@ def test_a_400_answer_carries_the_classifier(writer, kwargs, expected):
     assert got.json()["classifier"] == expected
 
 
-@pytest.mark.parametrize("kwargs, expected", [({}, "groq"), ({"classifier": "off"}, "off")])
+@pytest.mark.parametrize("kwargs, expected", [
+    ({}, "groq"), ({"classifier": "openrouter"}, "openrouter"), ({"classifier": "off"}, "off")])
 def test_the_coverage_answer_carries_the_classifier(writer, kwargs, expected):
     http = serve(writer, **kwargs)
     got = http.get("/news/coverage", params={"from": z(at(0)), "to": z(at(30))},
@@ -636,6 +638,16 @@ def test_the_app_reads_the_setting_the_recorder_reads(writer, monkeypatch):
     assert feed(serve(writer)).json()["classifier"] == "off"
     monkeypatch.setenv("NEWS_CLASSIFIER", "groq")
     assert feed(serve(writer)).json()["classifier"] == "groq"
+
+
+def test_every_endpoint_says_openrouter_and_the_api_needs_no_model_or_key(writer, monkeypatch):
+    for name in ("OPENROUTER_API_KEY", "NEWS_OPENROUTER_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NEWS_CLASSIFIER", "openrouter")
+    http = serve(writer)
+    assert http.get("/health").json()["classifier"] == "openrouter"
+    assert feed(http).json()["classifier"] == "openrouter"
+    assert news(http).json()["classifier"] == "openrouter"
 
 
 @pytest.mark.parametrize("value", ["none", "false", "gorq"])

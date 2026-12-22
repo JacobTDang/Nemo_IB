@@ -67,7 +67,23 @@ def test_the_recorder_runs_the_module_from_the_shared_image(recorder):
 def test_the_recorder_holds_only_the_keys_it_reads(recorder):
     assert set(recorder["environment"]) == {
         "TZ", "NEMO_NEWS_DB", "SEC_EMAIL", "NAME", "FINNHUB_API_KEY",
-        "GROQ_API_KEY", "NEWS_CLASSIFIER", "NEMO_DISCORD_OPS_WEBHOOK_URL"}
+        "GROQ_API_KEY", "OPENROUTER_API_KEY", "NEWS_OPENROUTER_MODEL",
+        "NEWS_CLASSIFIER", "NEMO_DISCORD_OPS_WEBHOOK_URL"}
+
+
+def test_an_openrouter_setting_that_is_missing_reaches_the_recorder_empty(recorder):
+    """The recorder refuses an empty one. A default here would hide that it is missing."""
+    for name in ("OPENROUTER_API_KEY", "NEWS_OPENROUTER_MODEL"):
+        assert recorder["environment"][name] == f"${{{name}:-}}"
+
+
+def test_the_model_in_the_env_example_is_one_the_recorder_accepts():
+    from news.classifier import check_free_model
+
+    env_example = (REPO / ".env.example").read_text()
+    [model] = re.findall(r"^NEWS_OPENROUTER_MODEL=(.*)$", env_example, re.M)
+    assert check_free_model(model) == model
+    assert re.search(r"^OPENROUTER_API_KEY=$", env_example, re.M)
 
 
 def test_the_recorder_writes_news_db_to_the_volume_the_backup_reads(recorder):
