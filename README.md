@@ -652,17 +652,21 @@ docker compose --env-file ../.env logs --tail 50 news-recorder
 any other model, and it has no default model. OpenRouter lets one account make 20
 requests a minute to free models. The daily limit is 1,000 requests, or 50 when
 the account has bought less than 10 credits. All programs that use the account
-share these limits. Therefore the recorder sends at most 15 requests a minute,
-and it labels at most 300 old items a day. An old item is one that has waited for
-more than ten minutes. The other old items stay in the queue for the next day.
+share these limits. Therefore the recorder sends at most 15 requests a minute and
+850 a day. Second attempts are in these numbers. Old items get at most 300 of the
+850. An old item is one that has waited for more than ten minutes. When the
+requests of the day are used, the recorder posts to the #ops channel and writes no
+label until 00:00 UTC. The items stay in the queue.
 
 The recorder labels every new headline. The classifier reads the headline
-and returns an impact and the markets that the headline can move. A reply that
-does not parse is `unlabelled`. It is never `low`. When the service refuses the
+and returns an impact and the markets that the headline can move. A bad reply is
+tried once more. After a second bad reply the item is `unlabelled` and leaves the
+queue. It is never `low`. When the service refuses the
 request (a bad key, a quota, an outage), the recorder writes no label, keeps the
 item queued, waits, tries again, and posts to the #ops channel after the third refusal in a
 row. Five rejected requests in a row, for example when the service removes the model,
-are a refusal too. Items from the last ten minutes are labelled first, so a
+are a refusal too. An item that fails four times while the service answers other
+items is also `unlabelled`. Items from the last ten minutes always go first, so a
 fresh headline is not held behind a burst. The recorder logs the queue depth
 once a minute.
 

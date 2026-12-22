@@ -1136,26 +1136,37 @@ refuses an answer with a `classifier` that it does not know.
 When you switch the classifier on after a long time with it off, the recorder
 labels the whole backlog, and those labels are not live: each is made more than
 ten minutes after its item was recorded. Groq gets the backlog at the rate limit
-of 25 requests a minute. OpenRouter gets 300 of them a day.
+of 25 requests a minute. With OpenRouter it gets at most 300 requests a day.
 
 **OpenRouter.** The model id must end in `:free`, or the recorder refuses to
-start. There is no default model, an alias (`~vendor/model-latest:free`) is
-refused, and the request names one model and no fallback. The key is the
+start. There is no default model. An alias (`~vendor/model-latest:free`), a router
+(`openrouter/...`) and a preset (`@preset/...`) are refused, and the request names
+one model and no fallback. The error shows the value only when it has the form of a
+model id, so a key pasted there by mistake is not in the log. The key is the
 account's own, so these limits are for everything that uses the account
 ([OpenRouter: limits](https://openrouter.ai/docs/api/reference/limits)):
 
 | Limit | OpenRouter allows | The recorder uses |
 |---|---|---|
 | Requests a minute | 20 | at most 15 |
-| Requests a UTC day | 1,000 (50 when less than 10 credits were ever bought) | one for each new item, two when the first reply is bad, and at most 300 for the backlog |
+| Requests a UTC day | 1,000 (50 when less than 10 credits were ever bought) | at most 850, second attempts and failed requests included; at most 300 of them for the backlog |
 
 Measured on 2026-12-15 to 2026-12-21, with each version of an item counted once:
 300 to 420 new items on a weekday, 38 and 56 on the two days of the weekend, and
 at most 16 in one minute after the first start.
-`gdelt` had no good poll in that week. It can bring up to 400 items in one poll,
-so the daily limit can run out if GDELT starts to answer. When it runs out, every
-request gets 429 until 00:00 UTC: no label is written, #ops gets a card, the
-agent stops new entries, and the items stay queued.
+
+Why 850: 150 of the 1,000 stay free for the other programs on the account. The
+trading agent uses about 20 a day. Of the 850, new items always have at least 550:
+420 on a busy weekday and 130 second attempts. An item is asked for only when there
+is room for both of its attempts.
+
+The recorder counts each request in the table `classifier_request` before it sends
+it, so a restart does not start the count again. When the 850 are used, it sends
+nothing until 00:00 UTC: no label is written, the log and one #ops card say so, and
+every item stays queued. Labels then go on, and a second card says so. A new item
+that waited over midnight is part of the backlog, and its label is not live.
+`gdelt` had no good poll in that week. It can bring up to 400 items in one poll, so
+the budget can run out if GDELT starts to answer.
 
 To see what is left of the day (it prints no key, and it uses no request of the
 quota):
@@ -1212,13 +1223,15 @@ service and the model (`groq:...` or `openrouter:...`), and a
 `classifier_version`: a hash of the prompt and the model. A new prompt is a new
 version and the old labels stay.
 
-Two kinds of failure, and they are not the same:
+The kinds of failure are not the same:
 
 - **A reply that does not match the schema, or a request the service rejects** (400,
   413, 422: Groq can answer 400 `json_validate_failed` for one headline alone, and
-  OpenRouter can answer 403 when a content filter declines one)
+  OpenRouter can answer 403 when a content filter declines one, as the HTTP status or
+  inside the body of an HTTP 200)
   is about one item. It is tried once more. After the second failure the item
-  gets the impact `unlabelled` and the error text. It is never `low`, so a
+  gets the impact `unlabelled` and the error text, and it leaves the queue: it is not
+  tried again. It is never `low`, so a
   reader that filters on impact cannot mistake a failure for quiet news.
 - **A refusal from the service** is not about the item: a bad key (401, 403), no
   credit (402), a spent quota (429), an outage (5xx), a timeout or a network error.
@@ -1229,6 +1242,12 @@ Two kinds of failure, and they are not the same:
   two refusals post nothing. A green card follows only a red one that went out.
   If this wrote `unlabelled` for each item, one wrong key would fill the table
   with rows that nothing labels again.
+- **One item that always fails.** A 5xx, a time-out or an answer with no message can
+  also be the fault of one headline. After such a failure the item goes behind the
+  others. It gets a strike when the service has answered another item since its last
+  strike. At the fourth strike it gets `unlabelled` and the error text, as after two
+  bad replies. In an outage no item is answered, so no item gets a second strike and
+  all stay queued. A bad key or a spent quota is never a strike.
 - **Five rejected requests in a row** are a refusal too. When the service removes a
   model, it answers 404 to every headline, and each 404 looks like a fault of
   its item. The thread counts the 4xx that it takes for item failures since the
@@ -1243,15 +1262,13 @@ Two kinds of failure, and they are not the same:
 hundreds of items, which is 16 minutes of work at 25 requests a minute. So the
 thread does not go oldest first:
 
-1. Items recorded in the last ten minutes go first, newest first. A Fed headline
+1. Items recorded in the last ten minutes always go first, newest first. A Fed headline
    that arrives in the middle of a GDELT burst is labelled next, and is live.
-2. Older items, the backlog, go oldest first, behind them.
-3. After four labels from the last ten minutes, the next one goes to the
-   backlog if it has anything. Fresh items can keep arriving for ever, and the
-   backlog must still move.
-4. With OpenRouter the backlog gets at most 300 labels a UTC day, because the
+2. Older items, the backlog, go oldest first, when no item from the last ten
+   minutes waits.
+3. With OpenRouter the backlog gets at most 300 requests a UTC day, because the
    daily quota is for fresh items first. The log then says once how many items are
-   held until 00:00 UTC. A restart does not give the backlog a second share.
+   held until 00:00 UTC. Fresh items are still labelled.
 
 The first start on a database that was recorded before the classifier existed
 labels that whole backlog, and none of those labels is live. The thread keeps

@@ -9,8 +9,8 @@ replies go through the same checks.
 
 An item is labelled from its headline alone. A reply that does not match the
 schema is tried once more. After the second failure the item gets `impact =
-"unlabelled"` and the error, never "low": a reader that filters on impact must
-not read a classifier failure as quiet news.
+"unlabelled"` and the error, and leaves the queue. It is never "low": a reader
+that filters on impact must not read a classifier failure as quiet news.
 
 That is for a failure about one item. A refused key (401, 403), a quota (429),
 an outage (5xx), a timeout: none of these is about the headline, and each would
@@ -21,7 +21,8 @@ labels again.
 
 Any other 4xx (400, 413, 422) is about the request, and Groq can answer 400
 (`json_validate_failed`) for one headline alone. So is an OpenRouter 403 that
-says a content filter declined the text. That is an item failure like a
+says a content filter declined the text, as the HTTP status or in the body of a
+200. That is an item failure like a
 reply that does not parse: tried once more, then `unlabelled`. Treated as an
 outage it would be retried for ever and stop every label behind it.
 
@@ -39,8 +40,9 @@ new labels carry a new version, and old labels stay as they were.
 `:free`, or the recorder refuses to start. There is no default model, and no
 request names a second one, so nothing can fall back to a paid model. Free
 models share one quota for the account: 20 requests a minute and 1,000 a UTC day
-(50 a day with less than 10 credits bought). `backlog_per_day` keeps old items
-from spending it, because a label on an old item is not live and a fresh
+(50 a day with less than 10 credits bought). `requests_per_day` keeps the
+recorder under it, second attempts included, and `backlog_per_day` keeps old
+items from using it up, because a label on an old item is not live and a fresh
 headline without a label is not seen.
 
 The classifier can be switched off, with `NEWS_CLASSIFIER=off`, and only that
@@ -81,9 +83,10 @@ MODE_ENV = "NEWS_CLASSIFIER"
 MODES = ("groq", "openrouter", "off")
 OPENROUTER_KEY_ENV = "OPENROUTER_API_KEY"
 OPENROUTER_MODEL_ENV = "NEWS_OPENROUTER_MODEL"
-# `vendor/model:free` and nothing else. An id that starts with `~` is an alias
-# of a vendor's newest model: what it runs can change while the id does not.
-_FREE_MODEL = re.compile(r"[^\s/:#,~][^\s/:#,]*/[^\s/:#,]+:free")
+# `vendor/model` with an optional `:variant`, and never a part that starts like
+# an API key. Only a value of this form is shown in an error.
+_PART = r"(?!g?sk[-_])[a-z0-9][a-z0-9._-]*"
+_MODEL_ID = re.compile(rf"{_PART}/{_PART}(:[a-z0-9-]+)?")
 RPM = 25
 TIMEOUT_S = 30.0
 ATTEMPTS = 2
@@ -118,11 +121,16 @@ class ProviderError(ClassifierError):
     """The service failed, not the item: a refused key, a quota, an outage.
 
     `wait_s` is how long the service asked us to wait, 0 when it did not say.
+    `suspect_item` is True for a failure that one headline can also cause, such
+    as a 502 or a time-out. A key or a quota is never one. One failure does not
+    tell the two apart, so the recorder's queue counts them.
     """
 
-    def __init__(self, message: str, *, wait_s: float = 0.0):
+    def __init__(self, message: str, *, wait_s: float = 0.0,
+                 suspect_item: bool = False):
         super().__init__(message)
         self.wait_s = wait_s
+        self.suspect_item = suspect_item
 
 
 @dataclass(frozen=True)
@@ -148,12 +156,20 @@ def classifier_mode() -> str:
 
 
 def check_free_model(model: str) -> str:
-    """`model` when it is the id of one free OpenRouter model. Else refused."""
-    if not _FREE_MODEL.fullmatch(model):
+    """`model` when it is the id of one free OpenRouter model. Else refused.
+
+    An `openrouter/` id is a router, an `@preset/` id holds its own settings and
+    a `~` id is an alias of a vendor's newest model: none of them is one model.
+    The value is shown only when it has the form of a model id, because a key
+    pasted on the wrong line of `.env` must not reach the log.
+    """
+    is_id = _MODEL_ID.fullmatch(model) is not None
+    if not is_id or not model.endswith(":free") or model.startswith("openrouter/"):
+        shown = repr(model) if is_id else "not a model id (the value is not shown)"
         raise RuntimeError(
-            f"{OPENROUTER_MODEL_ENV} is {model!r}. It must be the id of one free "
+            f"{OPENROUTER_MODEL_ENV} is {shown}. It must be the id of one free "
             f"OpenRouter model, 'vendor/model:free'. Only free models are "
-            f"allowed, and an alias that starts with '~' is not one model.")
+            f"allowed, and a router, a preset or an alias is not one model.")
     return model
 
 
@@ -252,8 +268,10 @@ class ChatClassifier:
     url: str
     rpm: int
     refusals: FrozenSet[int] = SERVICE_REFUSALS
-    # How many labels a UTC day may go to items past the live window. None is
-    # no limit. The recorder's queue reads it.
+    # The most requests in one UTC day, second attempts included, and how many
+    # of them may be for items past the live window. None is no limit. The
+    # recorder's queue keeps to them.
+    requests_per_day: Optional[int] = None
     backlog_per_day: Optional[int] = None
     # What the request body holds besides the model and the messages.
     options: Dict[str, Any] = {}
@@ -288,34 +306,48 @@ class ChatClassifier:
                               "content": f"HEADLINE: {headline}\n\nLabel this headline."}]}
         response, answer = self._post(body)
         if response.status_code != 200:
-            error = self._error_of(answer)
-            message = (f"{self.service} answered HTTP {response.status_code}"
-                       + self._detail(error))
-            if self._is_about_the_item(response.status_code, error):
-                self._rejections += 1
-                if self._rejections >= REJECTIONS_BEFORE_OUTAGE:
-                    raise ProviderError(
-                        f"{message} ({self._rejections} rejected requests in a row)")
-                raise ClassifierError(message)
-            raise ProviderError(message, wait_s=_asked_wait(response.headers))
+            raise self._failure(f"answered HTTP {response.status_code}",
+                                response.status_code, self._error_of(answer),
+                                wait_s=_asked_wait(response.headers))
         try:
             payload = json.loads(answer)
         except ValueError:
-            raise ProviderError(f"{self.service}'s response is not JSON") from None
+            raise ProviderError(f"{self.service}'s response is not JSON",
+                                suspect_item=True) from None
         try:
             choice = payload["choices"][0]
-            content = choice["message"]["content"]
         except (KeyError, IndexError, TypeError):
-            raise ProviderError(
-                f"{self.service}'s response has no message content"
-                + self._detail(self._error_of(answer))) from None
-        if choice.get("error") or choice.get("finish_reason") == "error":
-            # OpenRouter: the model's host failed after the 200 was sent.
-            raise ProviderError(
-                f"{self.service} answered HTTP 200 with an error"
-                + self._detail(choice.get("error")))
+            choice = None
+        in_choice = choice if isinstance(choice, dict) else {}
+        error = self._error_of(answer) or in_choice.get("error")
+        if error or in_choice.get("finish_reason") == "error":
+            # OpenRouter sends the 200 before the model's host has answered, so
+            # what the host says after that is in the body, its status too.
+            code = error.get("code") if isinstance(error, dict) else None
+            raise self._failure("answered HTTP 200 with an error",
+                                code if isinstance(code, int) else None, error)
+        try:
+            content = choice["message"]["content"]
+        except (KeyError, TypeError):
+            raise ProviderError(f"{self.service}'s response has no message content",
+                                suspect_item=True) from None
         self._rejections = 0
         return _parse(content)
+
+    def _failure(self, what: str, status: Optional[int], error: Any, *,
+                 wait_s: float = 0.0) -> ClassifierError:
+        """The error to raise for a request that failed with `status`, which is
+        None when an error in the body has no code."""
+        message = f"{self.service} {what}" + self._detail(error)
+        if self._is_about_the_item(status, error):
+            self._rejections += 1
+            if self._rejections >= REJECTIONS_BEFORE_OUTAGE:
+                return ProviderError(
+                    f"{message} ({self._rejections} rejected requests in a row)")
+            return ClassifierError(message)
+        return ProviderError(
+            message, wait_s=wait_s,
+            suspect_item=status is None or status == 408 or status >= 500)
 
     def _post(self, body: Dict[str, Any]) -> Tuple[httpx.Response, bytes]:
         """Send one request and read the whole answer inside the time-out.
@@ -337,14 +369,16 @@ class ChatClassifier:
                         if self._clock() > deadline:
                             raise ProviderError(
                                 f"{self.service} did not finish its answer in "
-                                f"{self._timeout:g} s")
+                                f"{self._timeout:g} s", suspect_item=True)
         except httpx.HTTPError as exc:
             raise ProviderError(
-                f"{self.service} request failed: {type(exc).__name__}") from None
+                f"{self.service} request failed: {type(exc).__name__}",
+                suspect_item=isinstance(exc, httpx.ReadTimeout)) from None
         return response, b"".join(chunks)
 
-    def _is_about_the_item(self, status: int, error: Any) -> bool:
-        return 400 <= status < 500 and status not in self.refusals
+    def _is_about_the_item(self, status: Optional[int], error: Any) -> bool:
+        return (status is not None and 400 <= status < 500
+                and status not in self.refusals)
 
     @staticmethod
     def _error_of(answer: bytes) -> Any:
@@ -390,8 +424,10 @@ class OpenRouterClassifier(ChatClassifier):
     rpm = 15
     # 402 is no credit and 408 is a time-out: neither is about the headline.
     refusals = SERVICE_REFUSALS | {402, 408}
-    # Of 1,000 requests a day. The sources bring about 400 new items on a busy
-    # weekday, and the rest is for second attempts and the account's other uses.
+    # The account has 1,000 a day. 150 stay free for its other programs: the
+    # trading agent uses about 20. Of the 850, the backlog gets 300. The other
+    # 550 are for the 300 to 420 new items of a weekday and second attempts.
+    requests_per_day = 850
     backlog_per_day = 300
     options = {"reasoning": {"enabled": False}}
 
@@ -410,11 +446,11 @@ class OpenRouterClassifier(ChatClassifier):
                 f"the id of a free model, 'vendor/model:free'. There is no default.")
         return cls(key, model=model, **kwargs)
 
-    def _is_about_the_item(self, status: int, error: Any) -> bool:
+    def _is_about_the_item(self, status: Optional[int], error: Any) -> bool:
         """A 403 is a spent budget, or a content filter that declined the text.
         OpenRouter tells them apart in the metadata, and only the second is
-        about the headline."""
-        if status == 403:
+        about the headline. An error in a 200 can come without a code."""
+        if status in (403, None):
             about = self._metadata(error)
             return (about.get("error_type") in ("content_policy_violation", "refusal")
                     or "reasons" in about or "patterns" in about)
@@ -441,7 +477,8 @@ def _warn(message: str) -> None:
 
 
 def label_item(store: NewsStore, classifier: Any, item: Dict[str, Any], *,
-               now: Callable[[], datetime] = utc_now) -> int:
+               now: Callable[[], datetime] = utc_now,
+               before_request: Callable[[], None] = lambda: None) -> int:
     """Label `item` and write the label. Returns the label id.
 
     Two attempts. A reply that does not match the schema twice writes
@@ -451,9 +488,11 @@ def label_item(store: NewsStore, classifier: Any, item: Dict[str, Any], *,
     propagates too.
 
     `now` is a clock. The store reads it once the write lock is held.
+    `before_request` is called before each attempt.
     """
     errors: List[str] = []
     for _ in range(ATTEMPTS):
+        before_request()
         try:
             result = classifier.classify(item["headline"])
         except ProviderError:
@@ -465,7 +504,12 @@ def label_item(store: NewsStore, classifier: Any, item: Dict[str, Any], *,
                            markets=result.markets, classifier=classifier.name,
                            classifier_version=classifier.version,
                            labelled_at=now)
-    error = " | ".join(errors)
+    return write_unlabelled(store, classifier, item, " | ".join(errors), now=now)
+
+
+def write_unlabelled(store: NewsStore, classifier: Any, item: Dict[str, Any],
+                     error: str, *, now: Callable[[], datetime] = utc_now) -> int:
+    """End `item` with the reason it has no label. Returns the label id."""
     _warn(f"item {item['id']} is unlabelled: {error}")
     return store.label(item["id"], impact="unlabelled", markets=[],
                        classifier=classifier.name,

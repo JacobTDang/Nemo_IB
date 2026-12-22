@@ -64,13 +64,25 @@ def env(monkeypatch):
 
 @pytest.mark.parametrize("model", [
     "vendor/model-1", "openai/gpt-4o", "vendor/model-1:nitro", "vendor/model:free:online",
-    "openrouter/free", "openrouter/auto", ":free", "vendor/:free", "model:free",
+    "openrouter/free", "openrouter/auto", "openrouter/auto:free", "@preset/x:free",
+    ":free", "vendor/:free", "model:free",
     "vendor/model-1:free # the tested one", "vendor/a:free,vendor/b"])
 def test_a_model_that_is_not_a_free_one_is_refused_naming_the_setting(model):
     with pytest.raises(RuntimeError) as raised:
         make((200, GOOD), model=model)
     message = str(raised.value)
-    assert "NEWS_OPENROUTER_MODEL" in message and ":free" in message and repr(model) in message
+    assert "NEWS_OPENROUTER_MODEL" in message and ":free" in message
+
+
+def test_the_refusal_shows_a_model_id_and_nothing_that_could_be_a_secret():
+    """A key pasted on the wrong line of `.env` must not reach the log."""
+    with pytest.raises(RuntimeError, match="'openai/gpt-4o'"):
+        make((200, GOOD), model="openai/gpt-4o")
+    for pasted in (KEY, f"{KEY}:free", f"vendor/{KEY}", f"{KEY}/x", f"OPENROUTER_API_KEY={KEY}",
+                   "https://discord.com/api/webhooks/1/secret-part", "0123456789abcdef" * 4):
+        with pytest.raises(RuntimeError, match="NEWS_OPENROUTER_MODEL") as raised:
+            make((200, GOOD), model=pasted)
+        assert pasted not in str(raised.value) and KEY not in str(raised.value)
 
 
 def test_an_alias_of_the_newest_model_is_refused():
@@ -123,6 +135,8 @@ def test_the_request_is_one_completion_of_one_model_with_the_headline_only():
     assert str(request.url) == "https://openrouter.ai/api/v1/chat/completions"
     assert request.headers["authorization"] == f"Bearer {KEY}"
     body = json.loads(request.content)
+    assert set(body) == {"model", "temperature", "max_tokens", "response_format",
+                         "reasoning", "messages"}, "and nothing else about us"
     assert body["model"] == MODEL
     assert "models" not in body, "a fallback list can end in a paid model"
     assert body["temperature"] == 0 and body["response_format"] == {"type": "json_object"}
@@ -186,6 +200,46 @@ def test_a_403_about_the_headline_does_not_block_the_queue(store, metadata):
     c, requests = make(refusal(403, "flagged", **metadata))
     clf.label_item(store, c, store.unlabelled()[0], now=lambda: T0)
     assert len(requests) == 2 and store.unlabelled() == []
+
+
+FILTERED = {"code": 403, "message": "flagged",
+            "metadata": {"error_type": "content_policy_violation"}}
+
+
+@pytest.mark.parametrize("body", [
+    {"error": FILTERED},
+    {"error": {**FILTERED, "metadata": {"error_type": "refusal"}}},
+    {"error": {"message": "flagged", "metadata": {"error_type": "refusal"}}},
+    {"choices": [{"finish_reason": "error", "message": {"content": ""}, "error": FILTERED}]},
+    {"choices": [{"finish_reason": "error", "error": FILTERED}]},
+], ids=["top-level", "refusal", "no code", "in the choice", "in a choice with no message"])
+def test_a_content_filter_inside_an_http_200_is_about_the_headline_too(store, body):
+    """Once a host has taken the request the 200 is out, and its refusal comes in
+    the body. Read as an outage the headline was asked for again without end."""
+    c, requests = make((200, body))
+    clf.label_item(store, c, store.unlabelled()[0], now=lambda: T0)
+    assert len(requests) == 2 and store.unlabelled() == []
+    [row] = store.items(T0, T0, T0 + timedelta(hours=1), require={})
+    assert row["label"]["impact"] == "unlabelled" and "flagged" in row["label"]["error"]
+
+
+def test_a_spent_budget_inside_an_http_200_is_still_the_service(store):
+    c, _ = make((200, {"error": {"code": 403, "message": "Budget limit exceeded",
+                                 "metadata": {"limit_source": "openrouter_key_limit"}}}))
+    with pytest.raises(clf.ProviderError, match="Budget limit"):
+        clf.label_item(store, c, store.unlabelled()[0], now=lambda: T0)
+
+
+@pytest.mark.parametrize("answer, suspect", [
+    (refusal(502), True), (refusal(503), True), ((200, {"error": {"code": 502}}), True),
+    ((200, {"choices": []}), True),
+    (refusal(401), False), (refusal(402), False), (refusal(403), False),
+    (refusal(429), False), ((200, {"error": {"code": 429}}), False)])
+def test_only_a_failure_that_one_headline_can_cause_makes_the_item_suspect(answer, suspect):
+    c, _ = make(answer)
+    with pytest.raises(clf.ProviderError) as raised:
+        c.classify("x")
+    assert raised.value.suspect_item is suspect
 
 
 def test_a_model_that_is_gone_becomes_an_outage_at_the_fifth_rejection():

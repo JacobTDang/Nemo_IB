@@ -21,7 +21,8 @@ from collections import deque
 from datetime import datetime, timedelta
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
-from news.classifier import CLASSIFIERS, ProviderError, classifier_mode, label_item
+from news.classifier import (ATTEMPTS, CLASSIFIERS, ProviderError, classifier_mode,
+                             label_item, write_unlabelled)
 from news.sources import (HttpStatusError, PartialFetch, Source, SourceError, all_sources,
                           optional_names)
 from news.store import LIVE_WINDOW, NewsStore, _as_datetime, iso_utc, utc_now
@@ -40,9 +41,9 @@ CLASSIFIER_IDLE_S = 5.0
 # to 5 minutes, and starts over at 5 seconds once a label is written.
 BACKOFF_START_S = 5.0
 BACKOFF_MAX_S = 300.0
-# While fresh items keep arriving, four labels in a row go to the live window,
-# then one to the backlog: one label in five.
-BACKLOG_EVERY = 4
+# An item that failed this many times, while the service answered others in
+# between, is the cause itself. It is written `unlabelled`.
+GIVE_UP_AFTER = 4
 # The classifier logs how many items wait for a label once in this many seconds.
 QUEUE_LOG_S = 60.0
 
@@ -194,6 +195,14 @@ class ClassifierWatch:
                  "row): no label is written and the items stay queued",
             ok=False, error=discord_post.redact(error)), "classifier")
 
+    def stopped(self, why: str) -> bool:
+        """Say that no label is written until the next day. False if the card
+        could not be posted."""
+        sent = _send_card(self._post, discord_post.ops_message(JOB, why, ok=False),
+                          "classifier")
+        self.down = self.down or sent
+        return sent
+
     def recovered(self) -> None:
         self.failures = 0
         if self.down and _send_card(self._post, discord_post.ops_message(
@@ -208,17 +217,20 @@ class LabelQueue:
     and the API hides it from a reader unless it asks. So the order is by
     whether an item can still be live:
 
-    - Items recorded inside the live window go first, newest first. A Fed
+    - Items recorded inside the live window always go first, newest first. A Fed
       headline that lands behind a GDELT burst of hundreds is labelled next, and
       is live, instead of waiting out the burst and missing the window.
-    - The backlog, items older than the window, goes oldest first, behind them.
-    - After `backlog_every` labels from the window, the next label goes to the
-      backlog if it has anything. Fresh items may keep arriving for ever, and
-      the backlog must still move.
-    - `backlog_per_day` is the most labels the backlog gets in one UTC day, for
-      a service with a daily quota. The rest of it is held until the next day.
-      The count starts from the labels in the store, so a restart does not give
-      the backlog a second share.
+    - The backlog, items older than the window, goes oldest first, when no item
+      in the window waits. Its labels are not live, so it can wait.
+    - An item whose request failed goes behind the others of its group.
+
+    An item that keeps failing is ended, not asked for without end: see `failed`.
+
+    A service with a daily quota has two limits for one UTC day. They count
+    requests, second attempts too. `requests_per_day` is for all items and
+    `backlog_per_day` is the backlog's share of it. An item is picked only when
+    there is room for both of its attempts. What is left waits for the next day.
+    The counts are read from the store, so a restart does not start them again.
 
     The items are held in memory, in id order, which is the order they were
     recorded in. Each is only its id, its headline and the time it was recorded,
@@ -229,18 +241,20 @@ class LabelQueue:
     """
 
     def __init__(self, store: NewsStore, *, window: timedelta = LIVE_WINDOW,
-                 backlog_every: int = BACKLOG_EVERY,
+                 requests_per_day: Optional[int] = None,
                  backlog_per_day: Optional[int] = None, chunk: int = 500):
         self._store = store
         self._window = window
-        self._every = backlog_every
-        self._per_day = backlog_per_day
-        self._day = ""
-        self._late_labels = 0
+        self._per_day = requests_per_day
+        self._backlog_per_day = backlog_per_day
         self._chunk = chunk
         self._items: Deque[Dict[str, Any]] = deque()
+        self._failed: Deque[Dict[str, Any]] = deque()
         self._loaded = 0
-        self._fresh_run = 0
+        # How many items the service has answered. For each item that failed:
+        # its strikes, and that number at its last one.
+        self._answered = 0
+        self._strikes: Dict[int, Tuple[int, int]] = {}
         self._picked: Optional[Tuple[Dict[str, Any], bool]] = None
 
     def refill(self) -> None:
@@ -255,50 +269,79 @@ class LabelQueue:
 
     def depth(self) -> int:
         """How many items wait for a label, the one picked last included."""
-        return len(self._items)
+        return len(self._items) + len(self._failed)
 
-    def _backlog_is_open(self, now: datetime) -> bool:
-        if self._per_day is None:
+    def _has_room(self, now: datetime, *, backlog: bool) -> bool:
+        limit = self._backlog_per_day if backlog else self._per_day
+        if limit is None:
             return True
-        day = iso_utc(now)[:10]
-        if day != self._day:
-            self._day, self._late_labels = day, self._store.late_labels(day)
-        return self._late_labels < self._per_day
+        used = self._store.requests_on(iso_utc(now)[:10])[1 if backlog else 0]
+        return used + ATTEMPTS <= limit
+
+    def budget_is_spent(self, now: datetime) -> bool:
+        """No request is left for any item on the UTC day of `now`."""
+        return not self._has_room(now, backlog=False)
 
     def pick(self, now: datetime) -> Optional[Dict[str, Any]]:
         """The item to label next at `now`, or None. `done` takes it off.
 
-        None with a `depth` above 0 means the backlog has had its share of the
-        day.
+        None with a `depth` above 0 means that the day's requests are used: all
+        of them, or the backlog's share.
         """
-        if not self._items:
+        if not self.depth() or self.budget_is_spent(now):
             return None
         cutoff = iso_utc(now - self._window)
-        oldest, newest = self._items[0], self._items[-1]
-        backlog = oldest["recorded_at"] < cutoff
-        fresh = newest["recorded_at"] >= cutoff
-        from_backlog = backlog and (not fresh or self._fresh_run >= self._every)
-        if from_backlog and not self._backlog_is_open(now):
-            if not fresh:
-                return None
-            from_backlog = False
-        item = oldest if from_backlog else newest
-        self._picked = (item, from_backlog)
+        newest = [self._items[-1]] if self._items else []
+        fresh = next((i for i in (*newest, *self._failed)
+                      if i["recorded_at"] >= cutoff), None)
+        if fresh is None and not self._has_room(now, backlog=True):
+            return None
+        item = fresh or (self._items[0] if self._items else self._failed[0])
+        self._picked = (item, fresh is None)
         return item
 
-    def done(self, item: Dict[str, Any]) -> None:
-        """`item`, the last one picked, has a label. Drop it."""
+    def log_request(self, now: datetime) -> None:
+        """Count one request for the item picked last, when there is a limit."""
+        if self._per_day is not None:
+            self._store.log_request(now, backlog=self._picked[1])
+
+    def _take(self, item: Dict[str, Any]) -> None:
         if self._picked is None or self._picked[0] is not item:
-            raise ValueError("done() takes the item that pick() returned last")
-        _, from_backlog = self._picked
-        if from_backlog:
-            self._items.popleft()
-            self._fresh_run = 0
-            self._late_labels += 1
-        else:
-            self._items.pop()
-            self._fresh_run += 1
+            raise ValueError("done() and failed() take the item that pick() "
+                             "returned last")
         self._picked = None
+        if self._items and self._items[-1] is item:
+            self._items.pop()
+        elif self._items and self._items[0] is item:
+            self._items.popleft()
+        else:
+            self._failed.remove(item)
+
+    def done(self, item: Dict[str, Any]) -> None:
+        """`item`, the last one picked, was answered and has a label. Drop it."""
+        self._take(item)
+        self._strikes.pop(item["id"], None)
+        self._answered += 1
+
+    def failed(self, item: Dict[str, Any], *, suspect: bool) -> bool:
+        """The request for `item`, the last one picked, failed. True when it is
+        off the queue, and the caller must write why.
+
+        That is at its `GIVE_UP_AFTER`th strike. A failure is a strike when one
+        headline can cause it (`suspect`) and the service has answered another
+        item since the last strike. In an outage nothing is answered, so no item
+        gets a second strike, however long it is.
+        """
+        self._take(item)
+        strikes, answered = self._strikes.get(item["id"], (0, -1))
+        if suspect and self._answered > answered:
+            strikes += 1
+            self._strikes[item["id"]] = (strikes, self._answered)
+        if strikes >= GIVE_UP_AFTER:
+            del self._strikes[item["id"]]
+            return True
+        self._failed.append(item)
+        return False
 
 
 def run_classifier(store: NewsStore, classifier: Any, stop: Any,
@@ -309,15 +352,17 @@ def run_classifier(store: NewsStore, classifier: Any, stop: Any,
     """Label every item that has no label, one label per transaction.
 
     `LabelQueue` sets the order: items still inside the live window first,
-    newest first, then the backlog oldest first, with one backlog label in every
-    five so it never starves.
+    newest first, then the backlog oldest first.
 
     A `ProviderError` (a refused key, a quota, an outage) writes nothing. The
-    item stays queued and is tried again after a wait that doubles to five
+    item stays queued. The next request comes after a wait that doubles to five
     minutes, or after the wait the service asked for if that is longer, and
-    never more than five minutes. After three refusals in a row `post` gets one card, and it gets one
-    more when a label is written after that. A fresh item that arrives during
-    the wait is tried first.
+    never more than five minutes. After three refusals in a row `post` gets one
+    card, and it gets one more when a label is written after that. An item that
+    keeps failing while others are answered is written `unlabelled`.
+
+    When the day's requests are used, the loop stops until 00:00 UTC. `post`
+    gets one card, every item stays queued, and labels then go on.
 
     The log gets the number of items waiting for a label at the start and then
     once a minute, so a queue that grows is seen before it is a day behind. A
@@ -327,10 +372,10 @@ def run_classifier(store: NewsStore, classifier: Any, stop: Any,
     grow in commit order.
     """
     watch = ClassifierWatch(post)
-    queue = LabelQueue(store, backlog_per_day=getattr(
-        classifier, "backlog_per_day", None))
+    queue = LabelQueue(store, requests_per_day=classifier.requests_per_day,
+                       backlog_per_day=classifier.backlog_per_day)
     last_logged: Optional[float] = None
-    held_on = ""
+    held_on = stopped_on = ""
     while not stop.is_set():
         queue.refill()
         tick = monotonic()
@@ -341,20 +386,39 @@ def run_classifier(store: NewsStore, classifier: Any, stop: Any,
         item = queue.pick(moment)
         if item is None:
             today = iso_utc(moment)[:10]
+            if queue.depth() and queue.budget_is_spent(moment):
+                if stopped_on != today:
+                    why = (f"the classifier has used its budget of "
+                           f"{classifier.requests_per_day} requests for today: no "
+                           f"label is written until 00:00 UTC, and "
+                           f"{queue.depth()} items stay queued")
+                    _warn(why)
+                    if watch.stopped(why):
+                        stopped_on = today
+                stop.wait(QUEUE_LOG_S)
+                continue
             if queue.depth() and held_on != today:
                 held_on = today
-                _warn(f"classifier: the backlog has had its labels for today; "
+                _warn(f"classifier: the backlog has had its requests for today; "
                       f"{queue.depth()} items are held until 00:00 UTC. Fresh "
                       f"items are still labelled")
             stop.wait(idle_s)
             continue
         try:
-            label_item(store, classifier, item, now=now)
+            label_item(store, classifier, item, now=now,
+                       before_request=lambda: queue.log_request(now()))
         except ProviderError as exc:
             watch.failed(str(exc))
+            given_up = queue.failed(item, suspect=exc.suspect_item)
+            if given_up:
+                write_unlabelled(store, classifier, item,
+                                 f"{exc} (failed {GIVE_UP_AFTER} times while other "
+                                 f"items were answered)", now=now)
             backoff = BACKOFF_START_S * 2 ** min(watch.failures - 1, 16)
             delay = min(BACKOFF_MAX_S, max(backoff, exc.wait_s))
-            _warn(f"classifier: {exc}; no label written, trying again in {delay:g} s")
+            _warn(f"classifier: {exc}; item {item['id']} "
+                  f"{'is given up' if given_up else 'stays queued'}, "
+                  f"next request in {delay:g} s")
             stop.wait(delay)
             continue
         watch.recovered()

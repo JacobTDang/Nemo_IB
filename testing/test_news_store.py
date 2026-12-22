@@ -35,13 +35,13 @@ def item(headline="Fed holds rates", *, source="finnhub_general",
 
 # ------------------------------------------------------------------- schema
 
-def test_the_schema_has_three_tables_in_wal_mode(store):
+def test_the_schema_has_its_tables_in_wal_mode(store):
     conn = sqlite3.connect(store.path)
     tables = {row[0] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'table'")}
     mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
     conn.close()
-    assert {"news_item", "news_label", "run_log"} <= tables
+    assert {"news_item", "news_label", "run_log", "classifier_request"} <= tables
     assert mode == "wal"
 
 
@@ -49,7 +49,8 @@ def test_init_schema_can_run_twice(store):
     store.init_schema()
 
 
-@pytest.mark.parametrize("table", ["news_item", "news_label", "run_log"])
+@pytest.mark.parametrize("table", ["news_item", "news_label", "run_log",
+                                   "classifier_request"])
 @pytest.mark.parametrize("statement", ["UPDATE {t} SET id = id", "DELETE FROM {t}"])
 def test_no_row_can_be_changed_or_removed(store, table, statement):
     """A row records what was seen at a moment. Update it and the store stops
@@ -59,6 +60,7 @@ def test_no_row_can_be_changed_or_removed(store, table, statement):
     store.label(item_id, impact="high", markets=["MNQ"], classifier="groq:m",
                 classifier_version="v1", labelled_at=at(1))
     store.log_poll("finnhub_general", at(), at(0.1), 1)
+    store.log_request(at(), backlog=False)
     conn = sqlite3.connect(store.path)
     with pytest.raises(sqlite3.IntegrityError, match="append-only"):
         conn.execute(statement.format(t=table))
