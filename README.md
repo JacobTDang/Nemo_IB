@@ -618,18 +618,24 @@ it skips is a failed poll, and its error text says `skipped`. A poll that GDELT
 does not refuse sets the wait back to 15 minutes. GDELT that stays down posts
 one card to #ops, and not one card for each poll.
 
-The recorder refuses to start when `SEC_EMAIL`, `FINNHUB_API_KEY`,
-`GROQ_API_KEY` (unless `NEWS_CLASSIFIER` is `off`) or
-`NEMO_DISCORD_OPS_WEBHOOK_URL` is empty. A worker that dies of any other error
+The recorder refuses to start when `SEC_EMAIL`, `FINNHUB_API_KEY` or
+`NEMO_DISCORD_OPS_WEBHOOK_URL` is empty, or when a setting that the classifier
+needs is empty. A worker that dies of any other error
 stops the container, and `restart: unless-stopped` starts it again.
 
-To run without a Groq key, set `NEWS_CLASSIFIER` to `off` in `.env`. The
-recorder then records headlines and writes no label, and `GROQ_API_KEY` is not
-needed. This is the only way to run without the key: a key that is missing never
-switches the classifier off. The default is `groq`, and any other value refuses
-to start. `news-api` reads the same setting and puts `"classifier": "off"` in its
-answers, so an empty label feed is not read as quiet news. Both services get the
-setting from the same `.env` line, so recreate both after a change:
+`NEWS_CLASSIFIER` in `.env` sets what writes the labels:
+
+| Value | Labels | Needs |
+|---|---|---|
+| `groq` (the default) | Through Groq | `GROQ_API_KEY` |
+| `openrouter` | Through one free OpenRouter model | `OPENROUTER_API_KEY` and `NEWS_OPENROUTER_MODEL` |
+| `off` | None. The recorder records headlines only | No key |
+
+Any other value refuses to start. To run without a key, set `off`. A key that is
+missing never switches the classifier off, and one service never replaces the
+other. `news-api` reads the same setting and puts it in its answers as
+`classifier`, so an empty label feed is not read as quiet news. Both services get
+the setting from the same `.env` line, so recreate both after a change:
 
 ```bash
 cd deploy
@@ -642,13 +648,25 @@ docker compose --env-file ../.env up -d news-recorder
 docker compose --env-file ../.env logs --tail 50 news-recorder
 ```
 
-The recorder also labels every new headline through Groq. It reads the headline
-and returns an impact and the markets that the headline can move. A reply that
-does not parse is `unlabelled`. It is never `low`. When Groq refuses the
+`NEWS_OPENROUTER_MODEL` must end in `:free`. The recorder refuses to start with
+any other model, and it has no default model. OpenRouter lets one account make 20
+requests a minute to free models. The daily limit is 1,000 requests, or 50 when
+the account has bought less than 10 credits. All programs that use the account
+share these limits. Therefore the recorder sends at most 12 requests a minute and
+850 a day. Second attempts are in these numbers. Old items get at most 300 of the
+850. An old item is one that has waited for more than ten minutes. When the
+requests of the day are used, the recorder posts to the #ops channel and writes no
+label until 00:00 UTC. The items stay in the queue.
+
+The recorder labels every new headline. The classifier reads the headline
+and returns an impact and the markets that the headline can move. A bad reply is
+tried once more. After a second bad reply the item is `unlabelled` and leaves the
+queue. It is never `low`. When the service refuses the
 request (a bad key, a quota, an outage), the recorder writes no label, keeps the
 item queued, waits, tries again, and posts to the #ops channel after the third refusal in a
-row. Five rejected requests in a row, for example when Groq removes the model,
-are a refusal too. Items from the last ten minutes are labelled first, so a
+row. Five rejected requests in a row, for example when the service removes the model,
+are a refusal too. An item that fails four times while the service answers other
+items is also `unlabelled`. Items from the last ten minutes always go first, so a
 fresh headline is not held behind a burst. The recorder logs the queue depth
 once a minute.
 
