@@ -48,8 +48,8 @@ request names a second one, so nothing can fall back to a paid model. Free
 models share one quota for the account: 20 requests a minute and 1,000 a UTC day
 (50 a day with less than 10 credits bought). `requests_per_day` keeps the
 recorder under it, second attempts included, and `backlog_per_day` keeps old
-items from using it up, because a label on an old item is not live and a fresh
-headline without a label is not seen.
+items and those of an optional source from using it up, because a label on an old
+item is not live and a fresh headline without a label is not seen.
 
 The classifier can be switched off, with `NEWS_CLASSIFIER=off`, and only that
 way. The default is `groq`. `groq` and `openrouter` refuse to start without
@@ -277,8 +277,8 @@ class ChatClassifier:
     rpm: int
     refusals: FrozenSet[int] = SERVICE_REFUSALS
     # The most requests in one UTC day, second attempts included, and how many
-    # of them may be for items past the live window. None is no limit. The
-    # recorder's queue keeps to them.
+    # of them may be for items past the live window or of an optional source.
+    # None is no limit. The recorder's queue keeps to them.
     requests_per_day: Optional[int] = None
     backlog_per_day: Optional[int] = None
     # What the request body holds besides the model and the messages.
@@ -434,8 +434,9 @@ class OpenRouterClassifier(ChatClassifier):
     # 402 is no credit and 408 is a time-out: neither is about the headline.
     refusals = SERVICE_REFUSALS | {402, 408}
     # The account has 1,000 a day. 150 stay free: 100 for the trading agent and
-    # 50 for anything else. Of the 850, the backlog gets 300. The other 550 are
-    # for the 300 to 420 new items of a weekday and second attempts.
+    # 50 for anything else. Of the 850, the backlog and the optional sources get
+    # 300. The other 550 are for the 300 to 420 new items that the other sources
+    # bring on a weekday, and second attempts.
     requests_per_day = 850
     backlog_per_day = 300
     options = {"reasoning": {"enabled": False}}

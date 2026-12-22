@@ -671,13 +671,13 @@ def test_unlabelled_walks_the_primary_key_and_probes_the_label_index(store):
     assert "idx_news_label_item" in plan, plan
 
 
-def test_unlabelled_carries_only_the_id_the_headline_and_the_recorded_at(store):
+def test_unlabelled_carries_only_what_the_queue_needs(store):
     store.record([RawItem(source="finnhub_general", source_id="1", headline="Fed holds",
                           url="https://e.com/1", body="x" * 5000, tickers=["SPY"])],
                  recorded_at=T0)
     [row] = store.unlabelled(5)
-    assert set(row) == {"id", "headline", "recorded_at"}, row
-    assert row["headline"] == "Fed holds"
+    assert set(row) == {"id", "source", "headline", "recorded_at"}, row
+    assert (row["source"], row["headline"]) == ("finnhub_general", "Fed holds")
 
 
 def test_the_unlabelled_query_never_reads_the_body_or_the_other_columns(store):
@@ -699,7 +699,7 @@ def test_the_unlabelled_query_never_reads_the_body_or_the_other_columns(store):
         conn.execute(NewsStore.UNLABELLED_SQL, (0, 5)).fetchall()
     finally:
         conn.close()
-    assert read == {"id", "headline", "recorded_at"}, read
+    assert read == {"id", "source", "headline", "recorded_at"}, read
 
 
 def test_an_item_labelled_unlabelled_is_not_picked_again(store):
@@ -943,6 +943,47 @@ def test_the_loop_reads_only_what_it_has_not_loaded_yet(store):
     assert len(starts) == 4, "one cheap query per iteration"
 
 
+def burst(*numbers):
+    """Items of `gdelt`, the optional source."""
+    return [RawItem(source="gdelt", source_id=f"g{n}", headline=f"Burst {n}", url="u")
+            for n in numbers]
+
+
+def test_a_fresh_item_goes_before_a_newer_one_of_an_optional_source(store):
+    store.record([item(1), item(2)], recorded_at=LATE)
+    store.record(burst(1, 2), recorded_at=LATE + timedelta(minutes=1))
+    stub = StubClassifier()
+    classify_loop(store, stub, FakeStop(loops=1), Poster(),
+                  now=Clock(LATE + timedelta(minutes=2)))
+    assert stub.seen == ["Headline 2", "Headline 1", "Burst 2", "Burst 1"]
+
+
+def test_a_fresh_item_of_an_optional_source_goes_before_the_backlog(store):
+    store.record([item(1)], recorded_at=T0)
+    store.record(burst(1, 2), recorded_at=LATE)
+    stub = StubClassifier()
+    classify_loop(store, stub, FakeStop(loops=1), Poster())
+    assert stub.seen == ["Burst 2", "Burst 1", "Headline 1"]
+
+
+def test_the_backlog_goes_oldest_first_whatever_the_source(store):
+    for n in (1, 2):
+        store.record([item(n)], recorded_at=T0)
+        store.record(burst(n), recorded_at=T0)
+    stub = StubClassifier()
+    classify_loop(store, stub, FakeStop(loops=1), Poster())
+    assert stub.seen == ["Headline 1", "Burst 1", "Headline 2", "Burst 2"]
+
+
+def test_a_fresh_item_that_failed_once_goes_before_an_optional_source(store):
+    store.record([item(1)], recorded_at=LATE)
+    store.record(burst(1), recorded_at=LATE)
+    stub = StubClassifier(lambda call: clf.ProviderError("HTTP 502", suspect_item=True)
+                          if call == 1 else clf.Classification("low", []))
+    classify_loop(store, stub, FakeStop(loops=2), Poster())
+    assert stub.seen == ["Headline 1", "Headline 1", "Burst 1"]
+
+
 class Mono:
     """A monotonic clock the test moves by hand."""
 
@@ -990,7 +1031,7 @@ def test_the_queue_depth_line_names_the_classifier(store, capsys):
 
 
 def queue_of(store, **kw):
-    q = recorder.LabelQueue(store, **kw)
+    q = recorder.LabelQueue(store, optional=frozenset({"gdelt"}), **kw)
     q.refill()
     return q
 
@@ -999,10 +1040,10 @@ def test_the_queue_is_empty_before_anything_is_recorded(store):
     assert queue_of(store).pick(LATE) is None
 
 
-def test_the_queue_holds_only_the_id_the_headline_and_the_recorded_at(store):
+def test_the_queue_never_holds_a_body(store):
     store.record([RawItem(source="gdelt", headline="Burst", url="https://g.example/1",
                           body="x" * 5000)], recorded_at=T0)
-    assert set(queue_of(store).pick(LATE)) == {"id", "headline", "recorded_at"}
+    assert set(queue_of(store).pick(LATE)) == {"id", "source", "headline", "recorded_at"}
 
 
 def test_done_takes_only_the_item_that_pick_returned(store):
@@ -1362,8 +1403,8 @@ def test_a_day_of_bad_replies_stays_inside_the_request_budget(store):
     def arrive():
         while (n := arrive.n) < 420 and midnight + timedelta(seconds=200 * n) <= sim.t:
             arrive.n = next(fresh) + 1
-            store.record([RawItem(source="gdelt", source_id=f"n{n}", headline=f"New {n}",
-                                  url="u")], recorded_at=sim.t)
+            store.record([RawItem(source="edgar_8k", source_id=f"n{n}",
+                                  headline=f"New {n}", url="u")], recorded_at=sim.t)
 
     arrive.n = 0
     arrive()
@@ -1379,6 +1420,82 @@ def test_a_day_of_bad_replies_stays_inside_the_request_budget(store):
     assert len(stub.seen) == 850, "every request counts, a second attempt too"
     assert sum(h.startswith("Old") for h in stub.seen) == 300
     assert len(post.cards) == 1 and "850" in post.cards[0] and "00:00 UTC" in post.cards[0]
+
+
+def test_a_fresh_item_of_an_optional_source_uses_the_backlogs_share(store, capsys):
+    sim = Sim(LATE)
+    store.record(burst(*range(10)), recorded_at=LATE)
+
+    def on_call(call):
+        if call == 3:
+            store.record([item(n) for n in range(5)], recorded_at=sim.t)
+
+    stub = Budgeted(on_call=on_call)
+    classify_loop(store, stub, FakeStop(loops=2), Poster(), now=sim)
+    assert stub.seen == ["Burst 9", "Burst 8", "Burst 7"] + [
+        f"Headline {n}" for n in range(4, -1, -1)]
+    assert store.requests_on("2026-12-15") == (8, 3)
+    [said] = [line for line in capsys.readouterr().err.splitlines() if "held" in line]
+    assert "7 items" in said and "optional" in said
+
+
+def test_an_item_of_an_optional_source_that_failed_still_uses_the_backlogs_share(store):
+    store.record(burst(1), recorded_at=LATE)
+    stub = Budgeted(clf.ProviderError("HTTP 502", suspect_item=True))
+    classify_loop(store, stub, FakeStop(loops=6), Poster(), now=Sim(LATE))
+    assert store.requests_on("2026-12-15") == (3, 3)
+
+
+def test_the_busiest_gdelt_day_costs_the_other_sources_no_live_label(store):
+    """Every GDELT poll of the day returns the most it can, all of it new: 38,400
+    items. The other sources bring their busiest weekday, 420 items, 19 of them
+    in the second of a GDELT poll, and 130 need a second attempt."""
+    midnight = datetime(2026, 12, 16, tzinfo=timezone.utc)
+    sim = Sim(midnight)
+    store.record([item(f"old {n}") for n in range(1000)], recorded_at=T0)
+    per_poll = len(gdelt.QUERIES) * gdelt.MAXRECORDS
+    polls = 86_400 // gdelt.INTERVAL_S
+    assert (per_poll, polls) == (400, 96)
+    due = [(gdelt.INTERVAL_S * p, burst(*range(p * per_poll, (p + 1) * per_poll)))
+           for p in range(polls)]
+    due += [(200 * n + 7, [item(n)]) for n in range(401)]
+    due += [(54_000, [item(n) for n in range(401, 420)])]
+    due.sort(key=lambda d: d[0], reverse=True)
+
+    def arrive():
+        while due and midnight + timedelta(seconds=due[-1][0]) <= sim.t:
+            seconds, items = due.pop()
+            store.record(items, recorded_at=midnight + timedelta(seconds=seconds))
+
+    arrive()
+
+    class OpenRouterLike(StubClassifier):
+        requests_per_day = clf.OpenRouterClassifier.requests_per_day
+        backlog_per_day = clf.OpenRouterClassifier.backlog_per_day
+        limiter = clf.RateLimiter(clf.OpenRouterClassifier.rpm, sleep=sim.advance,
+                                  clock=lambda: (sim.t - midnight).total_seconds())
+        bad = {f"Headline {n}" for n in range(0, 390, 3)}
+
+        def classify(self, headline):
+            self.limiter.acquire()
+            sim.advance(2)
+            arrive()
+            self.seen.append(headline)
+            if headline in self.bad:
+                self.bad.remove(headline)
+                raise clf.ClassifierError("empty")
+            return clf.Classification("low", [])
+
+    stub = OpenRouterLike()
+    assert len(stub.bad) == 130
+    classify_loop(store, stub, SimStop(sim, 23.99, arrive), Poster(), now=sim, idle_s=240.0)
+    assert not due
+    rows = store.items(midnight, sim.t, sim.t, require={}, live_only=False)
+    others = [r for r in rows if r["source"] != "gdelt"]
+    assert (len(rows) - len(others), len(others)) == (38_400, 420)
+    assert all(r["label"] and r["label"]["live"] for r in others)
+    total, share = store.requests_on("2026-12-16")
+    assert share <= 300 and total - share == 550
 
 
 def test_a_spent_budget_stops_loudly_drops_nothing_and_resumes_after_midnight(store, capsys):

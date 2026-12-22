@@ -19,7 +19,8 @@ import time
 import traceback
 from collections import deque
 from datetime import datetime, timedelta
-from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
+from typing import (Any, Callable, Deque, Dict, FrozenSet, List, Optional,
+                    Sequence, Tuple)
 
 from news.classifier import (ATTEMPTS, CLASSIFIERS, ProviderError, classifier_mode,
                              label_item, write_unlabelled)
@@ -217,38 +218,44 @@ class LabelQueue:
     and the API hides it from a reader unless it asks. So the order is by
     whether an item can still be live:
 
-    - Items recorded inside the live window always go first, newest first. A Fed
-      headline that lands behind a GDELT burst of hundreds is labelled next, and
-      is live, instead of waiting out the burst and missing the window.
-    - The backlog, items older than the window, goes oldest first, when no item
-      in the window waits. Its labels are not live, so it can wait.
+    - Items recorded inside the live window go first, newest first. Those of an
+      `optional` source come after all the others: a reader can do without them.
+      A Fed headline that lands behind a GDELT burst of hundreds is labelled
+      next, and is live, instead of waiting out the burst and missing the window.
+    - The backlog, items of any source older than the window, goes oldest first,
+      when no item in the window waits. Its labels are not live, so it can wait.
     - An item whose request failed goes behind the others of its group.
 
     An item that keeps failing is ended, not asked for without end: see `failed`.
 
     A service with a daily quota has two limits for one UTC day. They count
     requests, second attempts too. `requests_per_day` is for all items and
-    `backlog_per_day` is the backlog's share of it. An item is picked only when
+    `backlog_per_day` is the backlog's share of it. An item of an optional source
+    uses that share too, fresh or not, so a GDELT burst cannot spend what is kept
+    for the fresh items of the other sources. An item is picked only when
     there is room for both of its attempts. What is left waits for the next day.
     The counts are read from the store, so a restart does not start them again.
 
     The items are held in memory, in id order, which is the order they were
-    recorded in. Each is only its id, its headline and the time it was recorded,
-    never its body. They are read once, past the highest id already loaded, so an
-    iteration reads only what is new. At the first iteration that is every item
-    with no label. This is safe because the classifier thread is the only writer
-    of `news_label`: an item it has not labelled is one nobody has.
+    recorded in. Each is only its id, its source, its headline and the time it was
+    recorded, never its body. They are read once, past the highest id already
+    loaded, so an iteration reads only what is new. At the first iteration that is
+    every item with no label. This is safe because the classifier thread is the
+    only writer of `news_label`: an item it has not labelled is one nobody has.
     """
 
-    def __init__(self, store: NewsStore, *, window: timedelta = LIVE_WINDOW,
+    def __init__(self, store: NewsStore, *, optional: FrozenSet[str],
+                 window: timedelta = LIVE_WINDOW,
                  requests_per_day: Optional[int] = None,
                  backlog_per_day: Optional[int] = None, chunk: int = 500):
         self._store = store
+        self._optional = optional
         self._window = window
         self._per_day = requests_per_day
         self._backlog_per_day = backlog_per_day
         self._chunk = chunk
-        self._items: Deque[Dict[str, Any]] = deque()
+        # The items by whether their source is optional.
+        self._items: Dict[bool, Deque[Dict[str, Any]]] = {False: deque(), True: deque()}
         self._failed: Deque[Dict[str, Any]] = deque()
         self._loaded = 0
         # How many items the service has answered. For each item that failed:
@@ -262,14 +269,18 @@ class LabelQueue:
         while True:
             rows = self._store.unlabelled(self._chunk, after_id=self._loaded)
             if rows:
-                self._items.extend(rows)
+                for row in rows:
+                    self._items[self._is_optional(row)].append(row)
                 self._loaded = rows[-1]["id"]
             if len(rows) < self._chunk:
                 return
 
     def depth(self) -> int:
         """How many items wait for a label, the one picked last included."""
-        return len(self._items) + len(self._failed)
+        return sum(map(len, self._items.values())) + len(self._failed)
+
+    def _is_optional(self, item: Dict[str, Any]) -> bool:
+        return item["source"] in self._optional
 
     def _has_room(self, now: datetime, *, backlog: bool) -> bool:
         limit = self._backlog_per_day if backlog else self._per_day
@@ -286,19 +297,32 @@ class LabelQueue:
         """The item to label next at `now`, or None. `done` takes it off.
 
         None with a `depth` above 0 means that the day's requests are used: all
-        of them, or the backlog's share.
+        of them, or the share of the backlog and the optional sources.
         """
         if not self.depth() or self.budget_is_spent(now):
             return None
         cutoff = iso_utc(now - self._window)
-        newest = [self._items[-1]] if self._items else []
-        fresh = next((i for i in (*newest, *self._failed)
-                      if i["recorded_at"] >= cutoff), None)
-        if fresh is None and not self._has_room(now, backlog=True):
-            return None
-        item = fresh or (self._items[0] if self._items else self._failed[0])
-        self._picked = (item, fresh is None)
+        item = self._fresh(cutoff, optional=False)
+        from_share = item is None
+        if from_share:
+            if not self._has_room(now, backlog=True):
+                return None
+            item = self._fresh(cutoff, optional=True) or self._oldest()
+        self._picked = (item, from_share)
         return item
+
+    def _fresh(self, cutoff: str, *, optional: bool) -> Optional[Dict[str, Any]]:
+        """The next item recorded since `cutoff`, of the optional sources or of
+        the others: the newest one, or else one that failed."""
+        items = self._items[optional]
+        newest = [items[-1]] if items else []
+        failed = (i for i in self._failed if self._is_optional(i) == optional)
+        return next((i for i in (*newest, *failed) if i["recorded_at"] >= cutoff), None)
+
+    def _oldest(self) -> Dict[str, Any]:
+        """The oldest item of any source, or else the one that failed first."""
+        heads = [items[0] for items in self._items.values() if items]
+        return min(heads, key=lambda i: i["id"]) if heads else self._failed[0]
 
     def log_request(self, now: datetime) -> None:
         """Count one request for the item picked last, when there is a limit."""
@@ -310,10 +334,11 @@ class LabelQueue:
             raise ValueError("done() and failed() take the item that pick() "
                              "returned last")
         self._picked = None
-        if self._items and self._items[-1] is item:
-            self._items.pop()
-        elif self._items and self._items[0] is item:
-            self._items.popleft()
+        items = self._items[self._is_optional(item)]
+        if items and items[-1] is item:
+            items.pop()
+        elif items and items[0] is item:
+            items.popleft()
         else:
             self._failed.remove(item)
 
@@ -352,7 +377,7 @@ def run_classifier(store: NewsStore, classifier: Any, stop: Any,
     """Label every item that has no label, one label per transaction.
 
     `LabelQueue` sets the order: items still inside the live window first,
-    newest first, then the backlog oldest first.
+    newest first and the optional sources last, then the backlog oldest first.
 
     A `ProviderError` (a refused key, a quota, an outage) writes nothing. The
     item stays queued. The next request comes after a wait that doubles to five
@@ -372,7 +397,8 @@ def run_classifier(store: NewsStore, classifier: Any, stop: Any,
     grow in commit order.
     """
     watch = ClassifierWatch(post)
-    queue = LabelQueue(store, requests_per_day=classifier.requests_per_day,
+    queue = LabelQueue(store, optional=optional_names(),
+                       requests_per_day=classifier.requests_per_day,
                        backlog_per_day=classifier.backlog_per_day)
     last_logged: Optional[float] = None
     held_on = stopped_on = ""
@@ -399,9 +425,10 @@ def run_classifier(store: NewsStore, classifier: Any, stop: Any,
                 continue
             if queue.depth() and held_on != today:
                 held_on = today
-                _warn(f"classifier: the backlog has had its requests for today; "
-                      f"{queue.depth()} items are held until 00:00 UTC. Fresh "
-                      f"items are still labelled")
+                _warn(f"classifier: the backlog and the optional sources have had "
+                      f"their requests for today; {queue.depth()} items are held "
+                      f"until 00:00 UTC. Fresh items of the other sources are "
+                      f"still labelled")
             stop.wait(idle_s)
             continue
         try:

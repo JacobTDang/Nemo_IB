@@ -397,7 +397,11 @@ class NewsStore:
             return cursor.lastrowid
 
     def log_request(self, requested_at: Moment, *, backlog: bool) -> None:
-        """Count one request to a classifier service that has a daily budget."""
+        """Count one request to a classifier service that has a daily budget.
+
+        `backlog` is True when it uses the backlog's share of that budget: the
+        item is past the live window, or its source is optional.
+        """
         with self._write() as conn:
             conn.execute(
                 "INSERT INTO classifier_request (requested_at, backlog) "
@@ -539,7 +543,7 @@ class NewsStore:
         return count
 
     UNLABELLED_SQL = (
-        "SELECT i.id, i.headline, i.recorded_at FROM news_item i "
+        "SELECT i.id, i.source, i.headline, i.recorded_at FROM news_item i "
         "WHERE i.id > ? AND NOT EXISTS ("
         "  SELECT 1 FROM news_label l WHERE l.item_id = i.id) "
         "ORDER BY i.id LIMIT ?")
@@ -547,9 +551,10 @@ class NewsStore:
     def unlabelled(self, limit: int = 1, *, after_id: int = 0) -> List[Dict[str, Any]]:
         """Items past `after_id` that have no label of any kind, oldest first.
 
-        Each is `id`, `headline` and `recorded_at`, and nothing else: the
-        classifier labels a headline, and `LabelQueue` holds every item it has
-        not labelled in memory. A body can be long, so it is never read.
+        Each is `id`, `source`, `headline` and `recorded_at`, and nothing else:
+        the classifier labels a headline, and `LabelQueue` orders by the other
+        three and holds every item it has not labelled in memory. A body can be
+        long, so it is never read.
 
         Oldest first, by id. `LabelQueue` calls this with the highest id it has
         already loaded as `after_id`, so a call looks only at what is new. The
@@ -561,12 +566,13 @@ class NewsStore:
         """
         with self._read() as conn:
             rows = conn.execute(self.UNLABELLED_SQL, (after_id, limit)).fetchall()
-        return [{"id": row["id"], "headline": row["headline"],
-                 "recorded_at": row["recorded_at"]} for row in rows]
+        return [{"id": row["id"], "source": row["source"],
+                 "headline": row["headline"], "recorded_at": row["recorded_at"]}
+                for row in rows]
 
     def requests_on(self, day: str) -> Tuple[int, int]:
         """The requests counted on the UTC `day` (YYYY-MM-DD): all of them, and
-        those for items past the live window."""
+        those that used the backlog's share."""
         with self._read() as conn:
             total, backlog = conn.execute(
                 "SELECT COUNT(*), COALESCE(SUM(backlog), 0) FROM classifier_request "
