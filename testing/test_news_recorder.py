@@ -277,10 +277,60 @@ def run_until_answered(store, src, latencies):
 
 
 def test_one_transient_404_leaves_no_gap_in_the_coverage(store):
-    """The feed answered at 18:53:40.635 and 18:55:40.651 on 2026-12-21, with one
-    404 between: 120.015 s apart, over the limit of 120 s by a request's jitter."""
+    """The second request makes it a good poll, so no poll is missed at all."""
     src = ScriptedSource([], NOT_FOUND, [], [])
     cover = run_until_answered(store, src, [0.080, 0.104, 0.094, 0.094])
+    assert cover.covered, cover.gaps
+    assert longest_unobserved(store, src) < 70
+
+
+def longest_unobserved(store, src):
+    """The most seconds between the ends of two good polls in a row."""
+    import sqlite3
+
+    with sqlite3.connect(store.path) as conn:
+        ends = [datetime.fromisoformat(row[0]) for row in conn.execute(
+            "SELECT ended_at FROM run_log WHERE source = ? AND error IS NULL "
+            "ORDER BY ended_at", (src.name,))]
+    return max((b - a).total_seconds() for a, b in zip(ends, ends[1:]))
+
+
+TIME_OUT = SourceError("www.federalreserve.gov/feeds/press_all.xml: ReadTimeout")
+MISSED = [NOT_FOUND, NOT_FOUND]   # a poll and its second request both fail
+
+
+@pytest.mark.parametrize("after, latencies, unobserved, covered", [
+    # 18:53:40.635 to 18:55:40.651 on 2026-12-21, from the host.
+    pytest.param([[]], [0.095], 120.015, True, id="the-next-poll-is-fast"),
+    # 01:58:22 to 02:00:33 on 2026-12-22, from the host.
+    pytest.param([[]], [11.08], 131.0, True, id="the-next-poll-takes-11s"),
+    pytest.param([TIME_OUT, []], [20.0, 0.08], 145.0, True,
+                 id="the-next-poll-times-out-once"),
+    pytest.param([TIME_OUT, []], [20.0, 20.08], 165.0, False,
+                 id="the-next-poll-times-out-and-its-retry-takes-20s"),
+])
+def test_one_missed_poll_is_a_gap_only_past_150_seconds(
+        store, after, latencies, unobserved, covered):
+    src = ScriptedSource([], *MISSED, *after)
+    cover = run_until_answered(store, src, [0.08, 0.1, 0.1, *latencies])
+    assert store.trailing_failures(src.name) == 0
+    assert longest_unobserved(store, src) == pytest.approx(unobserved, abs=0.001)
+    assert cover.covered is covered, cover.gaps
+
+
+def test_two_missed_polls_in_a_row_are_a_gap(store):
+    src = ScriptedSource([], *MISSED, *MISSED, [])
+    cover = run_until_answered(store, src, [0.1] * 6)
+    assert longest_unobserved(store, src) == pytest.approx(180.0)
+    assert not cover.covered
+
+
+def test_two_missed_polls_after_a_slow_good_poll_are_deliberately_not_a_gap(store):
+    """The rule bounds the unobserved time, not the number of missed polls. A good
+    poll that took 45 s ended late, so only 135 s went unobserved after it."""
+    src = ScriptedSource(TIME_OUT, [], *MISSED, *MISSED, [])
+    cover = run_until_answered(store, src, [20.0, 20.0, 0.1, 0.1, 0.1, 0.1, 0.1])
+    assert longest_unobserved(store, src) == pytest.approx(135.1)
     assert cover.covered, cover.gaps
 
 

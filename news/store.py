@@ -13,7 +13,8 @@ fails when it is broken:
    and a label when `labelled_at <= known_at`. `published_*` is never the filter:
    an item published at 09:00 and recorded at 09:20 did not exist at 09:10.
 4. No silent gaps. `run_log` has one row per poll. A span in which a required
-   source has no successful poll raises `NoRecord`. It never answers "no news".
+   source went longer than two poll intervals plus `GAP_GRACE_S` with no
+   successful poll raises `NoRecord`. It never answers "no news".
 
 Every time is UTC and is stored as `YYYY-MM-DDTHH:MM:SS.ffffffZ`. The width is
 fixed, so text order is time order.
@@ -39,6 +40,11 @@ DB_ENV = "NEMO_NEWS_DB"
 # with hindsight and is not what a reader could have had at the time.
 LIVE_WINDOW = timedelta(minutes=10)
 
+# A source may go unobserved for two of its poll intervals plus this many
+# seconds. One missed poll already puts two good polls two intervals apart, and
+# the grace is for the time the next poll takes. It is the same for each source.
+GAP_GRACE_S = 30.0
+
 IMPACTS = ("high", "medium", "low")
 UNLABELLED = "unlabelled"
 _RANK = {"low": 1, "medium": 2, "high": 3}
@@ -48,7 +54,10 @@ Stamp = Union[datetime, str, Callable[[], Union[datetime, str]], None]
 
 
 class NoRecord(Exception):
-    """A required source has no successful poll across part of the span.
+    """A required source went too long with no successful poll in the span.
+
+    Too long is more than two of its poll intervals plus `GAP_GRACE_S`. A source
+    with no known successful poll at all is refused for a span of any length.
 
     The record cannot tell "no news" from "the recorder was not looking", so it
     refuses. `uncovered` holds one `Coverage` per source that failed.
@@ -62,9 +71,16 @@ class NoRecord(Exception):
         self.end = first.end
         self.gaps = first.gaps
         gaps = ", ".join(f"{a} to {b}" for a, b in first.gaps)
-        names = ", ".join(c.source for c in self.uncovered)
+        never = ", ".join(c.source for c in self.uncovered if c.last_success is None)
+        late = ", ".join(c.source for c in self.uncovered if c.last_success is not None)
+        causes = []
+        if never:
+            causes.append(f"{never} has no successful poll in or before the span")
+        if late:
+            causes.append(f"{late} went longer than two poll intervals plus "
+                          f"{GAP_GRACE_S:g} s with no successful poll in the span")
         super().__init__(
-            f"no record: {names} has no successful poll across the span "
+            f"no record: {'; '.join(causes)} "
             f"{first.start} to {first.end} (gaps for {first.source}: {gaps})")
 
 
@@ -435,8 +451,10 @@ class NewsStore:
                  known_at: Optional[Moment] = None) -> Coverage:
         """Whether `source` was being polled across `[start, end]`.
 
-        A gap is two successful polls more than twice `interval_s` apart. The
-        polls considered run from the last success at or before `start`, through
+        A gap is an unobserved stretch longer than twice `interval_s` plus
+        `GAP_GRACE_S`, from the end of one successful poll to the end of the
+        next. It bounds the time and does not count missed polls. The polls
+        considered run from the last success at or before `start`, through
         every success inside the span, to the first success after `end`, all
         only as far as `known_at` (a poll that ended later was not known). With
         no success after `end` yet, the gap from the last one runs to `end`.
@@ -459,7 +477,7 @@ class NewsStore:
         inside = [t for t in ended if start_s < t <= end_s]
         closing = [t for t in ended if t > end_s][:1]
         points = before[-1:] + inside + closing
-        limit = 2 * interval_s
+        limit = 2 * interval_s + GAP_GRACE_S
         gaps: List[Tuple[str, str]] = []
         if not points:
             gaps.append((start_s, end_s))

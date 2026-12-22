@@ -12,12 +12,18 @@ schema is tried once more. After the second failure the item gets `impact =
 "unlabelled"` and the error, and leaves the queue. It is never "low": a reader
 that filters on impact must not read a classifier failure as quiet news.
 
-That is for a failure about one item. A refused key (401, 403), a quota (429),
-an outage (5xx), a timeout: none of these is about the headline, and each would
+That is for a failure about one item. A refused key (401, 403), a quota (429)
+and a connection that was never made are not about the headline, and each would
 fail every item queued behind it. They raise `ProviderError`, no label is
 written, and the item stays queued for the recorder to retry after a backoff.
 Otherwise one bad key would fill the table with `unlabelled` rows that nothing
 labels again.
+
+A 5xx, a dropped connection, a read time-out or an answer with no message can
+be an outage or the fault of one headline, and one failure does not tell which.
+It raises `ProviderError` too, with `suspect_item` set. The recorder counts it as
+a strike when the service has answered another item since the item's last strike,
+and at the fourth strike (`GIVE_UP_AFTER`) it writes the item `unlabelled`.
 
 Any other 4xx (400, 413, 422) is about the request, and Groq can answer 400
 (`json_validate_failed`) for one headline alone. So is an OpenRouter 403 that

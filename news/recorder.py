@@ -31,8 +31,8 @@ from research import discord_post
 JOB = "news-recorder"
 DOWN_AFTER = 3
 # A feed can answer one request with a 404 or a time-out and the next one well.
-# Without a second request that is two intervals between good polls, which is the
-# limit `NewsStore.coverage` allows, and the milliseconds decide if it is a gap.
+# Without a second request the source goes unobserved for two intervals, and only
+# the grace in `NewsStore.coverage` (`GAP_GRACE_S`) keeps that from being a gap.
 RETRY_WAIT_S = 5.0
 # The server is there and says no. Asking again at once makes it worse.
 REFUSALS = (401, 403, 429)
