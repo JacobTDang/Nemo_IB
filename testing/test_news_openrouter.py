@@ -156,9 +156,10 @@ def test_the_label_row_names_openrouter_the_model_and_the_version(store):
 
 
 def test_the_limiter_leaves_room_under_the_twenty_a_minute_of_free_models():
-    """The limit is one for the account, and another program can use the same one."""
+    """The limit is one for the account. The trading agent asks at the moment news
+    breaks, when the classifier is busiest, and a 429 for it is a missed trade."""
     c, _ = make((200, GOOD), limiter=None)
-    assert c._limiter._max == clf.OpenRouterClassifier.rpm == 15
+    assert c._limiter._max == clf.OpenRouterClassifier.rpm == 12
 
 
 # ------------------------------------------------- the service or the headline

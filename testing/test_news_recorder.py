@@ -1299,7 +1299,8 @@ def test_groq_has_no_daily_budget_and_writes_no_request_rows(store):
 
 
 def test_the_openrouter_budget_leaves_room_for_the_trading_agent():
-    """1,000 a day for the account. 850 here leaves 150 for the agent. After the
+    """1,000 a day for the account. 850 here leaves 150: 100 for the agent and
+    50 for a test by hand or a second program. After the
     backlog's 300, 550 are for about 420 fresh items and their second attempts."""
     c = clf.OpenRouterClassifier
     assert (c.requests_per_day, c.backlog_per_day) == (850, 300)

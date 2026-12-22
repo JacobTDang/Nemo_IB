@@ -1,7 +1,7 @@
 """Impact labels from Groq or OpenRouter, for the news recorder.
 
 A thin `httpx` client for a chat completions endpoint with its own limiter: 25
-requests a minute for Groq, 15 for OpenRouter. The image ships neither `agent/`
+requests a minute for Groq, 12 for OpenRouter. The image ships neither `agent/`
 nor the `openai` and `ollama` packages its Groq template imports, so this does
 not reuse them. The prompt is modelled on `agent/Materiality_Classifier.py`'s,
 written for two futures markets. Both services get the same prompt, and their
@@ -420,13 +420,14 @@ class OpenRouterClassifier(ChatClassifier):
     mode = "openrouter"
     service = "OpenRouter"
     url = "https://openrouter.ai/api/v1/chat/completions"
-    # The limit is 20 a minute for the account, whichever key or program asks.
-    rpm = 15
+    # The limit is 20 a minute for the account, whichever key or program asks. 8
+    # stay free for the trading agent, which asks when news breaks, as this does.
+    rpm = 12
     # 402 is no credit and 408 is a time-out: neither is about the headline.
     refusals = SERVICE_REFUSALS | {402, 408}
-    # The account has 1,000 a day. 150 stay free for its other programs: the
-    # trading agent uses about 20. Of the 850, the backlog gets 300. The other
-    # 550 are for the 300 to 420 new items of a weekday and second attempts.
+    # The account has 1,000 a day. 150 stay free: 100 for the trading agent and
+    # 50 for anything else. Of the 850, the backlog gets 300. The other 550 are
+    # for the 300 to 420 new items of a weekday and second attempts.
     requests_per_day = 850
     backlog_per_day = 300
     options = {"reasoning": {"enabled": False}}

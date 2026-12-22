@@ -1148,15 +1148,21 @@ account's own, so these limits are for everything that uses the account
 
 | Limit | OpenRouter allows | The recorder uses |
 |---|---|---|
-| Requests a minute | 20 | at most 15 |
+| Requests a minute | 20 | at most 12 |
 | Requests a UTC day | 1,000 (50 when less than 10 credits were ever bought) | at most 850, second attempts and failed requests included; at most 300 of them for the backlog |
 
 Measured on 2026-12-15 to 2026-12-21, with each version of an item counted once:
 300 to 420 new items on a weekday, 38 and 56 on the two days of the weekend, and
-at most 16 in one minute after the first start.
+at most 19 in any 60 seconds. This leaves out the first start and one deploy that
+recorded the 8-K feed again.
 
-Why 850: 150 of the 1,000 stay free for the other programs on the account. The
-trading agent uses about 20 a day. Of the 850, new items always have at least 550:
+Why 12 a minute: the trading agent uses the same account, and it asks when news
+breaks, which is when the recorder is busiest. A 429 for the agent is a missed trade,
+so 8 of the 20 stay free for it. The items of that week, replayed at 12 a minute and
+2 seconds a request, waited 80 seconds for a label at most, with the backlog busy too.
+
+Why 850 a day: 150 of the 1,000 stay free, 100 for the trading agent (it uses about 20
+on a usual day) and 50 for anything else on the account. Of the 850, new items always have at least 550:
 420 on a busy weekday and 130 second attempts. An item is asked for only when there
 is room for both of its attempts.
 
@@ -1217,7 +1223,7 @@ four requests.
 
 **Labels.** One more thread in the same process labels every item that has no
 label, from its headline alone, through Groq (`llama-3.1-8b-instant`, at most
-25 requests a minute) or OpenRouter (the model you set, at most 15). A label holds an impact (`high`, `medium` or `low`), the
+25 requests a minute) or OpenRouter (the model you set, at most 12). A label holds an impact (`high`, `medium` or `low`), the
 markets it can move (`MNQ`, `MGC` and the tickers the headline names), the
 service and the model (`groq:...` or `openrouter:...`), and a
 `classifier_version`: a hash of the prompt and the model. A new prompt is a new

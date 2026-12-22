@@ -652,7 +652,7 @@ docker compose --env-file ../.env logs --tail 50 news-recorder
 any other model, and it has no default model. OpenRouter lets one account make 20
 requests a minute to free models. The daily limit is 1,000 requests, or 50 when
 the account has bought less than 10 credits. All programs that use the account
-share these limits. Therefore the recorder sends at most 15 requests a minute and
+share these limits. Therefore the recorder sends at most 12 requests a minute and
 850 a day. Second attempts are in these numbers. Old items get at most 300 of the
 850. An old item is one that has waited for more than ten minutes. When the
 requests of the day are used, the recorder posts to the #ops channel and writes no
