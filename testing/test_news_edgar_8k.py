@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import pytest
 
 from news.sources import PartialFetch, SourceError, edgar_8k
+from news.store import NewsStore
 
 SINCE = datetime(2026, 12, 15, 14, 0, tzinfo=timezone.utc)
 
@@ -53,7 +54,8 @@ def test_entries_map_to_raw_items():
     first, second = fetch(FEED)
     assert first.source == "edgar_8k"
     assert first.headline == "8-K - Example Corp (0001234567) (Filer)"
-    assert first.source_id == "urn:tag:sec.gov,2008:accession-number=0001234567-26-000123"
+    assert first.source_id == \
+        "urn:tag:sec.gov,2008:accession-number=0001234567-26-000123:cik=0001234567"
     assert first.url.endswith("0001234567-26-000123-index.htm")
     assert first.published_raw == "2026-12-15T10:15:42-05:00", "the zone is kept"
     assert "AccNo:" in first.body
@@ -113,3 +115,42 @@ def test_an_entry_without_an_id_raises():
         b"<id>urn:tag:sec.gov,2008:accession-number=0000999888-26-000009</id>", b"")
     with pytest.raises(PartialFetch, match="id"):
         fetch(nameless)
+
+
+# ------------------------------------------- one filing, several companies
+
+JOINT_ID = "urn:tag:sec.gov,2008:accession-number=0000111111-26-000007"
+
+
+def _joint_entry(company, cik):
+    return (f'<entry><title>8-K - {company} ({cik}) (Filer)</title>'
+            f'<link rel="alternate" type="text/html" '
+            f'href="https://www.sec.gov/Archives/edgar/data/{int(cik)}/x-index.htm"/>'
+            f'<updated>2026-12-15T10:15:42-05:00</updated><id>{JOINT_ID}</id></entry>')
+
+
+JOINT_FEED = ('<?xml version="1.0" encoding="ISO-8859-1" ?>'
+              '<feed xmlns="http://www.w3.org/2005/Atom">'
+              + _joint_entry("Example Utility Co", "0000111111")
+              + _joint_entry("Example Holdings Corp", "0000222222")
+              + "</feed>").encode("iso-8859-1")
+
+
+def test_each_company_of_a_joint_filing_is_its_own_item():
+    """The feed lists a joint filing once per company, all under one accession
+    number. The id must tell the companies apart."""
+    first, second = fetch(JOINT_FEED)
+    assert first.source_id != second.source_id
+    assert first.source_id.startswith(JOINT_ID) and second.source_id.startswith(JOINT_ID)
+
+
+def test_a_joint_filing_that_stays_in_the_feed_is_recorded_once(tmp_path):
+    """With one id for both companies the store reads each as an edit of the
+    other, on every poll. One filing became 11,104 rows in three days."""
+    store = NewsStore(tmp_path / "news.db")
+    store.init_schema()
+    assert len(store.record(fetch(JOINT_FEED), recorded_at=SINCE)) == 2
+    for _ in range(3):
+        assert store.record(fetch(JOINT_FEED), recorded_at=SINCE) == []
+    rows = store.items(SINCE, SINCE, SINCE, require={})
+    assert [row["supersedes"] for row in rows] == [None, None]
