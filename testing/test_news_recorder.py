@@ -984,6 +984,15 @@ def test_a_fresh_item_that_failed_once_goes_before_an_optional_source(store):
     assert stub.seen == ["Headline 1", "Headline 1", "Burst 1"]
 
 
+def test_an_optional_item_that_failed_once_is_asked_for_again_before_the_backlog(store):
+    store.record([item(1), item(2)], recorded_at=T0)
+    store.record(burst(1), recorded_at=LATE)
+    stub = StubClassifier(lambda call: clf.ProviderError("HTTP 502", suspect_item=True)
+                          if call == 1 else clf.Classification("low", []))
+    classify_loop(store, stub, FakeStop(loops=2), Poster())
+    assert stub.seen == ["Burst 1", "Burst 1", "Headline 1", "Headline 2"]
+
+
 class Mono:
     """A monotonic clock the test moves by hand."""
 
